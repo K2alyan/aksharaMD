@@ -708,7 +708,10 @@ def test_scoring_policy_version_unchanged():
     # content, PDF-only). Crown-jewel geometric cross-reference detector
     # that catches silently dropped pages/sections by comparing PDF
     # text-layer word count against parsed markdown word count.
+    # Bumped 1.10 -> 1.11 by Cycle 1 severity tiers: annotates all 30
+    # SCORING_POLICY rules with ParseBench-2 critical/major/minor/benign
+    # taxonomy; adds informational severity_cap to ReadinessResult.
     # Any subsequent policy change must bump this again.
     # See docs/calibration/SCORING_POLICY.md.
     from aksharamd.scoring import SCORING_POLICY_VERSION
-    assert SCORING_POLICY_VERSION == "1.10"
+    assert SCORING_POLICY_VERSION == "1.11"
