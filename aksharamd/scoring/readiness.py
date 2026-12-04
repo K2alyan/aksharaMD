@@ -9,6 +9,8 @@ records (including suppressed ones), and human-readable notes.
 """
 from __future__ import annotations
 
+from typing import Literal
+
 from ..context import CompilationContext
 from ..models.block import Block, BlockType
 from .models import (
@@ -20,6 +22,25 @@ from .models import (
 
 # Backward-compat re-export
 ConfidenceResult = ReadinessResult
+
+_SEVERITY_TIER: dict[str, Literal["critical", "major", "minor", "benign"]] = {
+    "W_MULTICOLUMN_ORDER": "critical", "NEAR_EMPTY_OUTPUT": "critical",
+    "GLYPH_ARTIFACTS": "critical", "W_IMAGE_ONLY_TEXT_BAR_FAIL": "critical",
+    "W_ENCODING_ARTIFACTS": "critical", "W_GIBBERISH": "critical",
+    "W_DROPPED_CONTENT": "critical",
+    "OCR_REQUIRED": "major", "OCR_ATTEMPTED_SPARSE": "major",
+    "LOW_TEXT_DENSITY": "major", "W_TABLE_MISSING": "major",
+    "IMAGE_PLACEHOLDER_NO_FALLBACK": "major", "MISSING_PAGE": "major",
+    "REPEATED_CONTENT": "major", "W_PLACEHOLDER_STUB": "major",
+    "PARSE_ERRORS": "minor", "LARGE_BLOCK": "minor", "HEADING_ISSUES": "minor",
+    "NO_HEADINGS_MULTIPAGE": "minor", "COL_GENERIC_TABLES": "minor",
+    "TOKEN_BLOAT": "minor", "W_HEADER_FOOTER_TABLE_GARBLED": "minor",
+    "W_TABLE_EXPECTED_NOT_EXTRACTED": "minor", "NO_TEXT_IN_IMAGE": "minor",
+    "IMAGE_PLACEHOLDER_WITH_ASSETS": "benign",
+    "AUTO_OCR_BACKEND_SELECTED": "benign", "AUTO_OCR_BACKEND_FALLBACK": "benign",
+    "W_PDF_ATTACHMENT_IGNORED": "benign", "W_DETECTOR_TIMEOUT": "benign",
+    "FORMAT_BASELINE": "benign",
+}
 
 # ── Format-quality baselines ───────────────────────────────────────────────────
 # Starting confidence before any signal-based adjustments. Reflects how lossy
@@ -114,6 +135,7 @@ def compute_confidence(ctx: CompilationContext) -> ReadinessResult:
                 metric_value=float(len(errors)),
                 threshold=1.0,
             ),
+            severity_tier=_SEVERITY_TIER.get("PARSE_ERRORS"),
         ))
 
     # Missing pages (PDF/DOCX)
@@ -145,6 +167,7 @@ def compute_confidence(ctx: CompilationContext) -> ReadinessResult:
                 threshold=1.0,
                 extras={"total_pages": doc.pages, "missing_pct": pct},
             ),
+            severity_tier=_SEVERITY_TIER.get("MISSING_PAGE"),
         ))
 
     # Large blocks (likely a parse/merge failure)
@@ -165,6 +188,7 @@ def compute_confidence(ctx: CompilationContext) -> ReadinessResult:
                 metric_value=float(large_blocks),
                 threshold=1.0,
             ),
+            severity_tier=_SEVERITY_TIER.get("LARGE_BLOCK"),
         ))
 
     # Heading hierarchy issues
@@ -184,6 +208,7 @@ def compute_confidence(ctx: CompilationContext) -> ReadinessResult:
                 metric_value=float(heading_issues),
                 threshold=1.0,
             ),
+            severity_tier=_SEVERITY_TIER.get("HEADING_ISSUES"),
         ))
 
     # ── New quality-signal penalties ───────────────────────────────────────────
@@ -232,6 +257,7 @@ def compute_confidence(ctx: CompilationContext) -> ReadinessResult:
                 rule_id="IMAGE_PLACEHOLDER_WITH_ASSETS",
                 description="Image-only page; asset bytes available for multimodal use",
                 penalty=0,
+                severity_tier=_SEVERITY_TIER.get("IMAGE_PLACEHOLDER_WITH_ASSETS"),
             ))
         else:
             effective_penalty = max(0, score - 55)  # compute before capping
@@ -251,6 +277,7 @@ def compute_confidence(ctx: CompilationContext) -> ReadinessResult:
                     metric_value=float(len(placeholder_paragraphs)),
                     threshold=1.0,
                 ),
+                severity_tier=_SEVERITY_TIER.get("IMAGE_PLACEHOLDER_NO_FALLBACK"),
             ))
 
     # Backward-compat shim resolver: return either the populated
@@ -290,6 +317,7 @@ def compute_confidence(ctx: CompilationContext) -> ReadinessResult:
                 threshold=0.0,
                 extras={"image_pages": image_pages, "total_pages": total_pages, "classification": classification},
             ),
+            severity_tier=_SEVERITY_TIER.get("OCR_REQUIRED"),
         ))
 
     # OCR attempted but produced sparse output
@@ -335,6 +363,7 @@ def compute_confidence(ctx: CompilationContext) -> ReadinessResult:
                 threshold=0.0,
                 extras={"image_pages": image_pages, "total_pages": total_pages},
             ),
+            severity_tier=_SEVERITY_TIER.get("OCR_ATTEMPTED_SPARSE"),
         ))
 
     # Near-empty output
@@ -346,6 +375,7 @@ def compute_confidence(ctx: CompilationContext) -> ReadinessResult:
                 penalty=25,
                 suppressed=True,
                 suppression_reason="OCR_REQUIRED or OCR_ATTEMPTED_SPARSE already deducts for missing content",
+                severity_tier=_SEVERITY_TIER.get("NEAR_EMPTY_OUTPUT"),
             ))
         else:
             score -= 25
@@ -357,6 +387,7 @@ def compute_confidence(ctx: CompilationContext) -> ReadinessResult:
                 rule_id="NEAR_EMPTY_OUTPUT",
                 description="Very little text extracted relative to page count",
                 penalty=25,
+                severity_tier=_SEVERITY_TIER.get("NEAR_EMPTY_OUTPUT"),
             ))
 
     # Low text density
@@ -368,6 +399,7 @@ def compute_confidence(ctx: CompilationContext) -> ReadinessResult:
                 penalty=20,
                 suppressed=True,
                 suppression_reason="OCR_REQUIRED or OCR_ATTEMPTED_SPARSE already deducts for missing content",
+                severity_tier=_SEVERITY_TIER.get("LOW_TEXT_DENSITY"),
             ))
         else:
             score -= 20
@@ -379,6 +411,7 @@ def compute_confidence(ctx: CompilationContext) -> ReadinessResult:
                 rule_id="LOW_TEXT_DENSITY",
                 description="Low text density",
                 penalty=20,
+                severity_tier=_SEVERITY_TIER.get("LOW_TEXT_DENSITY"),
             ))
 
     # CID glyph artifacts
@@ -392,6 +425,7 @@ def compute_confidence(ctx: CompilationContext) -> ReadinessResult:
             rule_id="GLYPH_ARTIFACTS",
             description="CID glyph artifacts — non-embedded fonts; text likely garbled",
             penalty=25,
+            severity_tier=_SEVERITY_TIER.get("GLYPH_ARTIFACTS"),
         ))
 
     # Repeated content
@@ -405,6 +439,7 @@ def compute_confidence(ctx: CompilationContext) -> ReadinessResult:
             rule_id="REPEATED_CONTENT",
             description="Repeated content lines — boilerplate not fully removed",
             penalty=8,
+            severity_tier=_SEVERITY_TIER.get("REPEATED_CONTENT"),
         ))
 
     # Token bloat
@@ -418,6 +453,7 @@ def compute_confidence(ctx: CompilationContext) -> ReadinessResult:
             rule_id="TOKEN_BLOAT",
             description="Unusually high token count per page",
             penalty=8,
+            severity_tier=_SEVERITY_TIER.get("TOKEN_BLOAT"),
         ))
 
     # ── Structural signals ─────────────────────────────────────────────────────
@@ -438,6 +474,7 @@ def compute_confidence(ctx: CompilationContext) -> ReadinessResult:
                 threshold=1.0,
                 extras={"pages": doc.pages},
             ),
+            severity_tier=_SEVERITY_TIER.get("NO_HEADINGS_MULTIPAGE"),
         ))
 
     # ── Positive observations (notes only, no score change) ───────────────────
@@ -481,6 +518,7 @@ def compute_confidence(ctx: CompilationContext) -> ReadinessResult:
                     metric_value=float(col_generic),
                     threshold=1.0,
                 ),
+                severity_tier=_SEVERITY_TIER.get("COL_GENERIC_TABLES"),
             ))
         else:
             notes.append(f"{len(tables)} table(s) extracted with named columns.")
@@ -552,6 +590,7 @@ def compute_confidence(ctx: CompilationContext) -> ReadinessResult:
                 description="Image file has no extractable text",
                 penalty=10,
                 evidence=ReadinessEvidence(metric_name="paragraph_count", metric_value=0.0, threshold=1.0),
+                severity_tier=_SEVERITY_TIER.get("NO_TEXT_IN_IMAGE"),
             ))
         else:
             notes.append("Text extracted via OCR (Tesseract). Accuracy depends on image quality and font clarity.")
@@ -584,6 +623,7 @@ def compute_confidence(ctx: CompilationContext) -> ReadinessResult:
                     metric_value=float(len(problem_pages)),
                     threshold=1.0,
                 ),
+                severity_tier=_SEVERITY_TIER.get("W_MULTICOLUMN_ORDER"),
             ))
         else:
             deductions.append(DeductionRecord(
@@ -598,6 +638,7 @@ def compute_confidence(ctx: CompilationContext) -> ReadinessResult:
                     metric_value=float(len(problem_pages)),
                     threshold=1.0,
                 ),
+                severity_tier=_SEVERITY_TIER.get("W_MULTICOLUMN_ORDER"),
             ))
 
     # W_HEADER_FOOTER_TABLE_GARBLED — score cap at 84 (top of OK band).
@@ -630,6 +671,7 @@ def compute_confidence(ctx: CompilationContext) -> ReadinessResult:
                     metric_value=float(len(problem_tables)),
                     threshold=1.0,
                 ),
+                severity_tier=_SEVERITY_TIER.get("W_HEADER_FOOTER_TABLE_GARBLED"),
             ))
         else:
             deductions.append(DeductionRecord(
@@ -644,6 +686,7 @@ def compute_confidence(ctx: CompilationContext) -> ReadinessResult:
                     metric_value=float(len(problem_tables)),
                     threshold=1.0,
                 ),
+                severity_tier=_SEVERITY_TIER.get("W_HEADER_FOOTER_TABLE_GARBLED"),
             ))
 
     # W_TABLE_MISSING — score cap at 69 (RISKY band).
@@ -677,6 +720,7 @@ def compute_confidence(ctx: CompilationContext) -> ReadinessResult:
                     threshold=3.0,
                     extras={"total_leader_dot_matches": int(total_matches)},
                 ),
+                severity_tier=_SEVERITY_TIER.get("W_TABLE_MISSING"),
             ))
         else:
             deductions.append(DeductionRecord(
@@ -692,6 +736,7 @@ def compute_confidence(ctx: CompilationContext) -> ReadinessResult:
                     threshold=3.0,
                     extras={"total_leader_dot_matches": int(total_matches)},
                 ),
+                severity_tier=_SEVERITY_TIER.get("W_TABLE_MISSING"),
             ))
 
     # W_ENCODING_ARTIFACTS — score cap at 69 (RISKY band).
@@ -725,6 +770,7 @@ def compute_confidence(ctx: CompilationContext) -> ReadinessResult:
                     threshold=3.0,
                     extras={"mojibake_density": float(mojibake_density)},
                 ),
+                severity_tier=_SEVERITY_TIER.get("W_ENCODING_ARTIFACTS"),
             ))
         else:
             deductions.append(DeductionRecord(
@@ -740,6 +786,7 @@ def compute_confidence(ctx: CompilationContext) -> ReadinessResult:
                     threshold=3.0,
                     extras={"mojibake_density": float(mojibake_density)},
                 ),
+                severity_tier=_SEVERITY_TIER.get("W_ENCODING_ARTIFACTS"),
             ))
 
     # W_PLACEHOLDER_STUB — score cap at 84 (top of OK band).
@@ -789,6 +836,7 @@ def compute_confidence(ctx: CompilationContext) -> ReadinessResult:
                         "fired_triggers": list(fired_triggers),
                     },
                 ),
+                severity_tier=_SEVERITY_TIER.get("W_PLACEHOLDER_STUB"),
             ))
         else:
             deductions.append(DeductionRecord(
@@ -810,6 +858,7 @@ def compute_confidence(ctx: CompilationContext) -> ReadinessResult:
                         "fired_triggers": list(fired_triggers),
                     },
                 ),
+                severity_tier=_SEVERITY_TIER.get("W_PLACEHOLDER_STUB"),
             ))
 
     # W_DROPPED_CONTENT — score cap at 69 (RISKY band).
@@ -854,6 +903,7 @@ def compute_confidence(ctx: CompilationContext) -> ReadinessResult:
                         "missing_words": int(missing_words),
                     },
                 ),
+                severity_tier=_SEVERITY_TIER.get("W_DROPPED_CONTENT"),
             ))
         else:
             deductions.append(DeductionRecord(
@@ -873,6 +923,7 @@ def compute_confidence(ctx: CompilationContext) -> ReadinessResult:
                         "missing_words": int(missing_words),
                     },
                 ),
+                severity_tier=_SEVERITY_TIER.get("W_DROPPED_CONTENT"),
             ))
 
     # W_GIBBERISH — score cap at 84 (top of OK band).
@@ -916,6 +967,7 @@ def compute_confidence(ctx: CompilationContext) -> ReadinessResult:
                         "fired_triggers": list(fired_triggers),
                     },
                 ),
+                severity_tier=_SEVERITY_TIER.get("W_GIBBERISH"),
             ))
         else:
             deductions.append(DeductionRecord(
@@ -935,6 +987,7 @@ def compute_confidence(ctx: CompilationContext) -> ReadinessResult:
                         "fired_triggers": list(fired_triggers),
                     },
                 ),
+                severity_tier=_SEVERITY_TIER.get("W_GIBBERISH"),
             ))
 
     # W_IMAGE_ONLY_TEXT_BAR_FAIL — score cap at 69 (RISKY band).
@@ -977,6 +1030,7 @@ def compute_confidence(ctx: CompilationContext) -> ReadinessResult:
                         "ocr_available": iotbf_diag.get("ocr_available", False),
                     },
                 ),
+                severity_tier=_SEVERITY_TIER.get("W_IMAGE_ONLY_TEXT_BAR_FAIL"),
             ))
         else:
             deductions.append(DeductionRecord(
@@ -997,6 +1051,7 @@ def compute_confidence(ctx: CompilationContext) -> ReadinessResult:
                         "ocr_available": iotbf_diag.get("ocr_available", False),
                     },
                 ),
+                severity_tier=_SEVERITY_TIER.get("W_IMAGE_ONLY_TEXT_BAR_FAIL"),
             ))
 
     # W_TABLE_EXPECTED_NOT_EXTRACTED — score cap at 84 (top of OK band).
@@ -1033,6 +1088,7 @@ def compute_confidence(ctx: CompilationContext) -> ReadinessResult:
                     threshold=1.0,
                     extras={"pages": list(pages_missing)},
                 ),
+                severity_tier=_SEVERITY_TIER.get("W_TABLE_EXPECTED_NOT_EXTRACTED"),
             ))
         else:
             deductions.append(DeductionRecord(
@@ -1048,6 +1104,7 @@ def compute_confidence(ctx: CompilationContext) -> ReadinessResult:
                     threshold=1.0,
                     extras={"pages": list(pages_missing)},
                 ),
+                severity_tier=_SEVERITY_TIER.get("W_TABLE_EXPECTED_NOT_EXTRACTED"),
             ))
 
     # Informational: W_PDF_ATTACHMENT_IGNORED (zero penalty)
@@ -1063,6 +1120,7 @@ def compute_confidence(ctx: CompilationContext) -> ReadinessResult:
             description=f"PDF contains {att_count} embedded file attachment(s) that were not extracted",
             penalty=0,
             maturity=att_maturity,
+            severity_tier=_SEVERITY_TIER.get("W_PDF_ATTACHMENT_IGNORED"),
         ))
 
     # Informational: AUTO_OCR_BACKEND_SELECTED / AUTO_OCR_BACKEND_FALLBACK
@@ -1076,6 +1134,7 @@ def compute_confidence(ctx: CompilationContext) -> ReadinessResult:
             description="Auto Policy v1 selected an OCR backend for this document",
             penalty=0,
             maturity="informational",
+            severity_tier=_SEVERITY_TIER.get("AUTO_OCR_BACKEND_SELECTED"),
         ))
     if warnings_by_code.get("AUTO_OCR_BACKEND_FALLBACK", 0):
         informational.append(DeductionRecord(
@@ -1083,6 +1142,7 @@ def compute_confidence(ctx: CompilationContext) -> ReadinessResult:
             description="Auto Policy v1 fell back from the preferred backend to Tesseract",
             penalty=0,
             maturity="informational",
+            severity_tier=_SEVERITY_TIER.get("AUTO_OCR_BACKEND_FALLBACK"),
         ))
 
     # Token efficiency note
@@ -1092,12 +1152,19 @@ def compute_confidence(ctx: CompilationContext) -> ReadinessResult:
             pct = round(saved / ctx.original_tokens * 100)
             notes.append(f"Optimiser removed {saved:,} redundant tokens ({pct}%) - headers, footers, duplicates.")
 
+    _all_deductions = deductions + informational
+    critical_count = sum(1 for d in _all_deductions if d.severity_tier == "critical" and not d.suppressed)
+    major_count = sum(1 for d in _all_deductions if d.severity_tier == "major" and not d.suppressed)
+    minor_count = sum(1 for d in _all_deductions if d.severity_tier == "minor" and not d.suppressed)
+    severity_cap = max(0, 100 - 10 * critical_count - 5 * major_count - 2 * minor_count)
+
     return ReadinessResult(
         score=max(0, min(100, score)),
         notes=notes,
         deductions=deductions,
         informational=informational,
         scoring_policy_version=SCORING_POLICY_VERSION,
+        severity_cap=severity_cap,
     )
 
 

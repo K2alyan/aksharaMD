@@ -1302,6 +1302,7 @@ class Compiler:
             confidence = compute_confidence(ctx)
             ctx.manifest = ctx.manifest.model_copy(update={
                 "readiness_score": confidence.score,
+                "severity_cap": confidence.severity_cap,
                 "quality_band": _quality_band(confidence.score),
                 "confidence_notes": confidence.notes,
                 "deductions": [d.to_dict() for d in confidence.deductions],
