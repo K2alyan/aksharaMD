@@ -4,7 +4,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Literal
 
-SCORING_POLICY_VERSION = "1.10"
+SCORING_POLICY_VERSION = "1.11"
 
 
 @dataclass
@@ -38,6 +38,7 @@ class DeductionRecord:
     suppression_reason: str = ""
     evidence: ReadinessEvidence | None = None
     maturity: str = ""   # "stable" | "candidate" | "experimental" — empty means stable
+    severity_tier: Literal["critical", "major", "minor", "benign"] | None = None
 
     def to_dict(self) -> dict:
         d: dict = {
@@ -52,6 +53,8 @@ class DeductionRecord:
             d["evidence"] = self.evidence.to_dict()
         if self.maturity:
             d["maturity"] = self.maturity
+        if self.severity_tier is not None:
+            d["severity_tier"] = self.severity_tier
         return d
 
 
@@ -67,6 +70,7 @@ class ReadinessResult:
     deductions: list[DeductionRecord] = field(default_factory=list)
     informational: list[DeductionRecord] = field(default_factory=list)
     scoring_policy_version: str = SCORING_POLICY_VERSION
+    severity_cap: int | None = None  # ParseBench-2 severity cap: max(0, 100 - 10*critical - 5*major - 2*minor)
 
     @property
     def structural_score(self) -> int:
@@ -119,6 +123,7 @@ class ScoringRule:
     category: Literal["structural", "content", "meta"] = "structural"
     suppresses: list[str] = field(default_factory=list)   # rule_ids this suppresses
     suppressed_by: list[str] = field(default_factory=list)  # rule_ids that suppress this
+    severity_tier: str = ""  # "critical" | "major" | "minor" | "benign" — empty means unclassified
 
 
 # Central policy — single source of truth for all scoring rule metadata.
@@ -136,6 +141,7 @@ SCORING_POLICY: dict[str, ScoringRule] = {
         max_penalty=0,
         formula="score = FORMAT_BASE.get(file_type, 72)",
         category="meta",
+        severity_tier="benign",
     ),
     "PARSE_ERRORS": ScoringRule(
         rule_id="PARSE_ERRORS",
@@ -143,6 +149,7 @@ SCORING_POLICY: dict[str, ScoringRule] = {
         max_penalty=30,
         formula="min(30, n_errors × 12)",
         category="content",
+        severity_tier="minor",
     ),
     "MISSING_PAGE": ScoringRule(
         rule_id="MISSING_PAGE",
@@ -150,6 +157,7 @@ SCORING_POLICY: dict[str, ScoringRule] = {
         max_penalty=38,  # 30 + 8 for ≥50%
         formula="min(30, n × 4) [+ 8 if ≥50% pages affected]",
         category="content",
+        severity_tier="major",
     ),
     "LARGE_BLOCK": ScoringRule(
         rule_id="LARGE_BLOCK",
@@ -160,6 +168,7 @@ SCORING_POLICY: dict[str, ScoringRule] = {
         # incorrectly across sections), not on corrupted content. Symmetric
         # with HEADING_ISSUES. Category flipped 2026-09-13 per checker audit.
         category="structural",
+        severity_tier="minor",
     ),
     "HEADING_ISSUES": ScoringRule(
         rule_id="HEADING_ISSUES",
@@ -167,6 +176,7 @@ SCORING_POLICY: dict[str, ScoringRule] = {
         max_penalty=8,
         formula="min(8, n × 2)",
         category="structural",
+        severity_tier="minor",
     ),
     "IMAGE_PLACEHOLDER_NO_FALLBACK": ScoringRule(
         rule_id="IMAGE_PLACEHOLDER_NO_FALLBACK",
@@ -174,6 +184,7 @@ SCORING_POLICY: dict[str, ScoringRule] = {
         max_penalty=45,  # expressed as a cap: score capped at 55
         formula="score = min(score, 55)",
         category="content",
+        severity_tier="major",
     ),
     "OCR_REQUIRED": ScoringRule(
         rule_id="OCR_REQUIRED",
@@ -182,6 +193,7 @@ SCORING_POLICY: dict[str, ScoringRule] = {
         formula="min(40, int(image_ratio × 40) + 10)",
         category="content",
         suppresses=["NEAR_EMPTY_OUTPUT", "LOW_TEXT_DENSITY"],
+        severity_tier="major",
     ),
     "OCR_ATTEMPTED_SPARSE": ScoringRule(
         rule_id="OCR_ATTEMPTED_SPARSE",
@@ -190,6 +202,7 @@ SCORING_POLICY: dict[str, ScoringRule] = {
         formula="min(40, int(image_ratio × 40) + 10)",
         category="content",
         suppresses=["NEAR_EMPTY_OUTPUT", "LOW_TEXT_DENSITY"],
+        severity_tier="major",
     ),
     "NEAR_EMPTY_OUTPUT": ScoringRule(
         rule_id="NEAR_EMPTY_OUTPUT",
@@ -198,6 +211,7 @@ SCORING_POLICY: dict[str, ScoringRule] = {
         formula="25 (fixed)",
         category="content",
         suppressed_by=["OCR_REQUIRED", "OCR_ATTEMPTED_SPARSE"],
+        severity_tier="critical",
     ),
     "LOW_TEXT_DENSITY": ScoringRule(
         rule_id="LOW_TEXT_DENSITY",
@@ -206,6 +220,7 @@ SCORING_POLICY: dict[str, ScoringRule] = {
         formula="20 (fixed)",
         category="content",
         suppressed_by=["OCR_REQUIRED", "OCR_ATTEMPTED_SPARSE"],
+        severity_tier="major",
     ),
     "GLYPH_ARTIFACTS": ScoringRule(
         rule_id="GLYPH_ARTIFACTS",
@@ -213,6 +228,7 @@ SCORING_POLICY: dict[str, ScoringRule] = {
         max_penalty=25,
         formula="25 (fixed)",
         category="content",
+        severity_tier="critical",
     ),
     "REPEATED_CONTENT": ScoringRule(
         rule_id="REPEATED_CONTENT",
@@ -220,6 +236,7 @@ SCORING_POLICY: dict[str, ScoringRule] = {
         max_penalty=8,
         formula="8 (fixed)",
         category="content",
+        severity_tier="major",
     ),
     "TOKEN_BLOAT": ScoringRule(
         rule_id="TOKEN_BLOAT",
@@ -227,6 +244,7 @@ SCORING_POLICY: dict[str, ScoringRule] = {
         max_penalty=8,
         formula="8 (fixed)",
         category="content",
+        severity_tier="minor",
     ),
     "NO_HEADINGS_MULTIPAGE": ScoringRule(
         rule_id="NO_HEADINGS_MULTIPAGE",
@@ -234,6 +252,7 @@ SCORING_POLICY: dict[str, ScoringRule] = {
         max_penalty=6,
         formula="6 (fixed, pages > 3 only)",
         category="structural",
+        severity_tier="minor",
     ),
     "COL_GENERIC_TABLES": ScoringRule(
         rule_id="COL_GENERIC_TABLES",
@@ -245,6 +264,7 @@ SCORING_POLICY: dict[str, ScoringRule] = {
         # header. Table-structure failure, not content-quality failure.
         # Category flipped 2026-09-13 per checker audit.
         category="structural",
+        severity_tier="minor",
     ),
     "NO_TEXT_IN_IMAGE": ScoringRule(
         rule_id="NO_TEXT_IN_IMAGE",
@@ -252,6 +272,7 @@ SCORING_POLICY: dict[str, ScoringRule] = {
         max_penalty=10,
         formula="10 (fixed)",
         category="content",
+        severity_tier="minor",
     ),
     "W_MULTICOLUMN_ORDER": ScoringRule(
         rule_id="W_MULTICOLUMN_ORDER",
@@ -259,6 +280,7 @@ SCORING_POLICY: dict[str, ScoringRule] = {
         max_penalty=31,  # cap at 69; max realized penalty is 100 - 69 = 31
         formula="score = min(score, 69)  # RISKY band",
         category="structural",
+        severity_tier="critical",
     ),
     "W_HEADER_FOOTER_TABLE_GARBLED": ScoringRule(
         rule_id="W_HEADER_FOOTER_TABLE_GARBLED",
@@ -266,6 +288,7 @@ SCORING_POLICY: dict[str, ScoringRule] = {
         max_penalty=16,  # cap at 84; max realized penalty is 100 - 84 = 16
         formula="score = min(score, 84)  # top of OK band",
         category="structural",
+        severity_tier="minor",
     ),
     "W_TABLE_MISSING": ScoringRule(
         rule_id="W_TABLE_MISSING",
@@ -273,6 +296,7 @@ SCORING_POLICY: dict[str, ScoringRule] = {
         max_penalty=31,  # cap at 69; max realized penalty is 100 - 69 = 31
         formula="score = min(score, 69)  # RISKY band",
         category="structural",
+        severity_tier="major",
     ),
     "W_ENCODING_ARTIFACTS": ScoringRule(
         rule_id="W_ENCODING_ARTIFACTS",
@@ -280,6 +304,7 @@ SCORING_POLICY: dict[str, ScoringRule] = {
         max_penalty=31,  # cap at 69; max realized penalty is 100 - 69 = 31
         formula="score = min(score, 69)  # RISKY band",
         category="content",
+        severity_tier="critical",
     ),
     "W_IMAGE_ONLY_TEXT_BAR_FAIL": ScoringRule(
         rule_id="W_IMAGE_ONLY_TEXT_BAR_FAIL",
@@ -287,6 +312,7 @@ SCORING_POLICY: dict[str, ScoringRule] = {
         max_penalty=31,  # cap at 69; max realized penalty is 100 - 69 = 31
         formula="score = min(score, 69)  # RISKY band",
         category="content",
+        severity_tier="critical",
     ),
     "W_TABLE_EXPECTED_NOT_EXTRACTED": ScoringRule(
         rule_id="W_TABLE_EXPECTED_NOT_EXTRACTED",
@@ -294,6 +320,7 @@ SCORING_POLICY: dict[str, ScoringRule] = {
         max_penalty=16,  # cap at 84; max realized penalty is 100 - 84 = 16
         formula="score = min(score, 84)  # top of OK band",
         category="content",
+        severity_tier="minor",
     ),
     "W_PDF_ATTACHMENT_IGNORED": ScoringRule(
         rule_id="W_PDF_ATTACHMENT_IGNORED",
@@ -301,6 +328,7 @@ SCORING_POLICY: dict[str, ScoringRule] = {
         max_penalty=0,
         formula="0 (observational only)",
         category="meta",
+        severity_tier="benign",
     ),
     "IMAGE_PLACEHOLDER_WITH_ASSETS": ScoringRule(
         rule_id="IMAGE_PLACEHOLDER_WITH_ASSETS",
@@ -308,6 +336,7 @@ SCORING_POLICY: dict[str, ScoringRule] = {
         max_penalty=0,
         formula="0 (informational only)",
         category="meta",
+        severity_tier="benign",
     ),
     "AUTO_OCR_BACKEND_SELECTED": ScoringRule(
         rule_id="AUTO_OCR_BACKEND_SELECTED",
@@ -315,6 +344,7 @@ SCORING_POLICY: dict[str, ScoringRule] = {
         max_penalty=0,
         formula="0 (informational only)",
         category="meta",
+        severity_tier="benign",
     ),
     "AUTO_OCR_BACKEND_FALLBACK": ScoringRule(
         rule_id="AUTO_OCR_BACKEND_FALLBACK",
@@ -322,6 +352,7 @@ SCORING_POLICY: dict[str, ScoringRule] = {
         max_penalty=0,
         formula="0 (informational only)",
         category="meta",
+        severity_tier="benign",
     ),
     "W_DETECTOR_TIMEOUT": ScoringRule(
         rule_id="W_DETECTOR_TIMEOUT",
@@ -333,6 +364,7 @@ SCORING_POLICY: dict[str, ScoringRule] = {
         max_penalty=0,
         formula="0 (informational only)",
         category="meta",
+        severity_tier="benign",
     ),
     "W_PLACEHOLDER_STUB": ScoringRule(
         rule_id="W_PLACEHOLDER_STUB",
@@ -348,6 +380,7 @@ SCORING_POLICY: dict[str, ScoringRule] = {
         max_penalty=16,  # cap at 84; max realized penalty is 100 - 84 = 16
         formula="score = min(score, 84)  # top of OK band",
         category="content",
+        severity_tier="major",
     ),
     "W_GIBBERISH": ScoringRule(
         rule_id="W_GIBBERISH",
@@ -364,6 +397,7 @@ SCORING_POLICY: dict[str, ScoringRule] = {
         max_penalty=16,  # cap at 84; max realized penalty is 100 - 84 = 16
         formula="score = min(score, 84)  # top of OK band",
         category="content",
+        severity_tier="critical",
     ),
     "W_DROPPED_CONTENT": ScoringRule(
         rule_id="W_DROPPED_CONTENT",
@@ -379,5 +413,6 @@ SCORING_POLICY: dict[str, ScoringRule] = {
         max_penalty=31,  # cap at 69; max realized penalty is 100 - 69 = 31
         formula="score = min(score, 69)  # RISKY band",
         category="content",
+        severity_tier="critical",
     ),
 }

@@ -18,8 +18,8 @@ from aksharamd.scoring.models import (
 _VALID_CATEGORIES = {"structural", "content", "meta"}
 
 
-def test_scoring_policy_version_is_1_10():
-    assert SCORING_POLICY_VERSION == "1.10"
+def test_scoring_policy_version_is_1_11():
+    assert SCORING_POLICY_VERSION == "1.11"
 
 
 def test_every_scoring_rule_has_a_valid_category():
