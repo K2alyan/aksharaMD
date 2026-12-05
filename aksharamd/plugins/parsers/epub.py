@@ -16,7 +16,7 @@ _SKIP_TAGS = {"script", "style", "nav", "aside"}
 _MAX_CONTENT_CHARS = 60_000
 
 
-def _parse_html_content(html_bytes: bytes) -> list[tuple[BlockType, str, int | None, str | None]]:
+def _parse_html_content(html_bytes: str | bytes) -> list[tuple[BlockType, str, int | None, str | None]]:
     """
     Returns list of (block_type, content, level, extra) where extra is the
     image src href for IMAGE blocks and None for all other block types.
