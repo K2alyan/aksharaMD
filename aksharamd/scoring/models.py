@@ -4,7 +4,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Literal
 
-SCORING_POLICY_VERSION = "1.12"
+SCORING_POLICY_VERSION = "1.13"
 
 
 @dataclass
@@ -293,6 +293,14 @@ SCORING_POLICY: dict[str, ScoringRule] = {
     "W_TABLE_MISSING": ScoringRule(
         rule_id="W_TABLE_MISSING",
         description="Score cap when leader-dot density indicates a TOC/table was flattened to prose (candidate maturity)",
+        max_penalty=31,  # cap at 69; max realized penalty is 100 - 69 = 31
+        formula="score = min(score, 69)  # RISKY band",
+        category="structural",
+        severity_tier="major",
+    ),
+    "W_TABLE_GEOMETRY_LOSS": ScoringRule(
+        rule_id="W_TABLE_GEOMETRY_LOSS",
+        description="Score cap when geometric table detection finds PDF tables absent or structurally mismatched in extracted markdown (candidate maturity)",
         max_penalty=31,  # cap at 69; max realized penalty is 100 - 69 = 31
         formula="score = min(score, 69)  # RISKY band",
         category="structural",

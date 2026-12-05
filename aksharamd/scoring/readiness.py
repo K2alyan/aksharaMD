@@ -30,6 +30,7 @@ _SEVERITY_TIER: dict[str, Literal["critical", "major", "minor", "benign"]] = {
     "W_DROPPED_CONTENT": "critical",
     "OCR_REQUIRED": "major", "OCR_ATTEMPTED_SPARSE": "major",
     "LOW_TEXT_DENSITY": "major", "W_TABLE_MISSING": "major",
+    "W_TABLE_GEOMETRY_LOSS": "major",
     "IMAGE_PLACEHOLDER_NO_FALLBACK": "major", "MISSING_PAGE": "major",
     "REPEATED_CONTENT": "major", "W_PLACEHOLDER_STUB": "major",
     "PARSE_ERRORS": "minor", "LARGE_BLOCK": "minor", "HEADING_ISSUES": "minor",
@@ -737,6 +738,73 @@ def compute_confidence(ctx: CompilationContext) -> ReadinessResult:
                     extras={"total_leader_dot_matches": int(total_matches)},
                 ),
                 severity_tier=_SEVERITY_TIER.get("W_TABLE_MISSING"),
+            ))
+
+    # W_TABLE_GEOMETRY_LOSS — score cap at 69 (RISKY band).
+    # Rationale: geometric detection from assess_source_candidate() found tables
+    # in the PDF's layout layer absent or mismatched in extracted markdown.
+    # Higher-precision signal than leader-dot heuristics (PyMuPDF draws explicit
+    # bounding boxes; a miss means the parser skipped a confirmed table). Fires
+    # independently of W_TABLE_MISSING — both apply the same 69 cap; because
+    # score = min(score, cap), duplicate application is idempotent.
+    # See docs/calibration/SCORING_POLICY.md for the cap decision.
+    _TGL_CAP = 69
+    if warnings_by_code.get("W_TABLE_GEOMETRY_LOSS", 0):
+        tgl_diag = doc.metadata.get("table_geometry_diagnostics", {})
+        tgl_maturity = tgl_diag.get("warning_maturity", "")
+        source_table_count = tgl_diag.get("source_table_count", 0)
+        matched = tgl_diag.get("matched_source_table_count", 0)
+        candidate_count = tgl_diag.get("candidate_markdown_table_count", 0)
+        if score > _TGL_CAP:
+            effective_penalty = score - _TGL_CAP
+            score = _TGL_CAP
+            notes.append(
+                f"PDF contains {source_table_count} geometrically detected table(s) but only "
+                f"{matched} matched in extracted markdown. Score capped at {_TGL_CAP} "
+                "(RISKY band). [W_TABLE_GEOMETRY_LOSS]"
+            )
+            deductions.append(DeductionRecord(
+                rule_id="W_TABLE_GEOMETRY_LOSS",
+                description=(
+                    f"Geometric table loss ({source_table_count} in PDF, "
+                    f"{matched} matched); score capped at {_TGL_CAP}"
+                ),
+                penalty=effective_penalty,
+                maturity=tgl_maturity,
+                evidence=ReadinessEvidence(
+                    metric_name="matched_source_table_count",
+                    metric_value=float(matched),
+                    threshold=float(source_table_count),
+                    extras={
+                        "source_table_count": int(source_table_count),
+                        "matched_source_table_count": int(matched),
+                        "candidate_markdown_table_count": int(candidate_count),
+                    },
+                ),
+                severity_tier=_SEVERITY_TIER.get("W_TABLE_GEOMETRY_LOSS"),
+            ))
+        else:
+            deductions.append(DeductionRecord(
+                rule_id="W_TABLE_GEOMETRY_LOSS",
+                description=(
+                    f"Geometric table loss ({source_table_count} in PDF, "
+                    f"{matched} matched); cap ({_TGL_CAP}) did not apply"
+                ),
+                penalty=0,
+                suppressed=True,
+                suppression_reason=f"score already <= {_TGL_CAP}",
+                maturity=tgl_maturity,
+                evidence=ReadinessEvidence(
+                    metric_name="matched_source_table_count",
+                    metric_value=float(matched),
+                    threshold=float(source_table_count),
+                    extras={
+                        "source_table_count": int(source_table_count),
+                        "matched_source_table_count": int(matched),
+                        "candidate_markdown_table_count": int(candidate_count),
+                    },
+                ),
+                severity_tier=_SEVERITY_TIER.get("W_TABLE_GEOMETRY_LOSS"),
             ))
 
     # W_ENCODING_ARTIFACTS — score cap at 69 (RISKY band).

@@ -129,8 +129,55 @@ def test_active_critical_reduces_severity_cap() -> None:
     )
 
 
-def test_scoring_policy_version_is_1_12() -> None:
-    assert SCORING_POLICY_VERSION == "1.12"
+def test_scoring_policy_version_is_1_13() -> None:
+    assert SCORING_POLICY_VERSION == "1.13"
+
+
+# ── W_TABLE_GEOMETRY_LOSS scoring ─────────────────────────────────────────────
+
+def test_w_table_geometry_loss_in_policy_and_tier() -> None:
+    assert "W_TABLE_GEOMETRY_LOSS" in SCORING_POLICY
+    assert _SEVERITY_TIER.get("W_TABLE_GEOMETRY_LOSS") == "major"
+
+
+def test_w_table_geometry_loss_caps_score_at_69() -> None:
+    # Inject the warning and diagnostic metadata; scorer should cap at 69.
+    ctx = _make_ctx()
+    ctx.document.metadata["table_geometry_diagnostics"] = {
+        "source_table_count": 2,
+        "matched_source_table_count": 0,
+        "candidate_markdown_table_count": 0,
+        "verdict": "Verdict.FAIL",
+        "finding_codes": ["MISSING_SOURCE_TABLE_STRUCTURE"],
+        "warning_maturity": "candidate",
+    }
+    ctx.warn("W_TABLE_GEOMETRY_LOSS", "2 PDF tables, 0 matched in markdown")
+    result = compute_confidence(ctx)
+    fired = [d for d in result.deductions if d.rule_id == "W_TABLE_GEOMETRY_LOSS" and not d.suppressed]
+    assert fired, "W_TABLE_GEOMETRY_LOSS must fire as an active deduction"
+    assert result.score == 69, f"Score must be capped at 69; got {result.score}"
+    assert fired[0].evidence.extras["source_table_count"] == 2
+    assert fired[0].severity_tier == "major"
+
+
+def test_w_table_geometry_loss_suppressed_when_score_already_low() -> None:
+    # If score is already ≤ 69 from another deduction, the cap is suppressed.
+    ctx = _make_ctx()
+    ctx.document.metadata["table_geometry_diagnostics"] = {
+        "source_table_count": 1,
+        "matched_source_table_count": 0,
+        "candidate_markdown_table_count": 0,
+        "verdict": "Verdict.FAIL",
+        "finding_codes": ["MISSING_SOURCE_TABLE_STRUCTURE"],
+        "warning_maturity": "candidate",
+    }
+    ctx.warn("W_TABLE_GEOMETRY_LOSS", "1 PDF table, 0 matched")
+    ctx.warn("W_MULTICOLUMN_ORDER", "column interleaving")  # penalty 31 → score 69
+    result = compute_confidence(ctx)
+    tgl = next((d for d in result.deductions if d.rule_id == "W_TABLE_GEOMETRY_LOSS"), None)
+    assert tgl is not None
+    assert tgl.suppressed, "Cap must be suppressed when score is already at 69"
+    assert tgl.penalty == 0
 
 
 # ── Cycle 2: cap enforcement ──────────────────────────────────────────────────
