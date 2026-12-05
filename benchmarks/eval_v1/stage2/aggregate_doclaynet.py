@@ -6,13 +6,16 @@ Reads all ``stage2_doclaynet_result.json`` files produced by
 Per-parser table-detection metrics (precision, recall, FPR) with 95%
 Wilson confidence intervals.
 
-Detector validation for W_TABLE_MISSING and W_HEADER_FOOTER_TABLE_GARBLED:
+Detector validation for W_TABLE_MISSING, W_HEADER_FOOTER_TABLE_GARBLED, and
+W_TABLE_GEOMETRY_LOSS:
 - W_TABLE_MISSING precision/recall against GT table presence.
   True positive: detector fires AND GT has a table AND parser failed to
   extract it (i.e., the warning is a correct alarm).
   False positive: detector fires but GT has no table (incorrect alarm).
 - W_HEADER_FOOTER_TABLE_GARBLED: treated as a page-level table region
   heuristic; same TP/FP logic as above.
+- W_TABLE_GEOMETRY_LOSS: source-aware detector (v2 schema only); fires when
+  PyMuPDF geometric detection finds PDF tables absent from extracted markdown.
 
 Spearman ρ(readiness_score, gt_table_extracted) — tests whether a
 higher readiness score predicts correct table extraction.
@@ -39,12 +42,16 @@ ROOT = Path(__file__).parent.parent.parent.parent
 DEFAULT_RUN_DIR = ROOT / "benchmarks" / "results" / "stage1-track-a-doclaynet-2026-09-17"
 MANIFEST_PATH = ROOT / "docs" / "evaluation" / "STAGE1_EXECUTION_MANIFEST.json"
 
-STAGE2_SCHEMA_VERSION = "1"
-AGGREGATOR_VERSION = "1"
+STAGE2_SCHEMA_VERSION = "2"
+AGGREGATOR_VERSION = "2"
+
+# Schema versions this aggregator can process (v1 = markdown-only, v2 = source-aware).
+_ACCEPTED_SCHEMA_VERSIONS = {"1", "2"}
 
 # Detector codes of interest for detector-validation analysis.
 DETECTOR_W_TABLE_MISSING = "W_TABLE_MISSING"
 DETECTOR_W_HFTG = "W_HEADER_FOOTER_TABLE_GARBLED"
+DETECTOR_W_TABLE_GEOMETRY_LOSS = "W_TABLE_GEOMETRY_LOSS"
 
 
 # ---------------------------------------------------------------------------
@@ -109,7 +116,7 @@ def _load_results(run_dir: Path) -> list[dict]:
     for path in sorted(run_dir.rglob("stage2_doclaynet_result.json")):
         try:
             d = json.loads(path.read_text(encoding="utf-8"))
-            if d.get("stage2_schema_version") == STAGE2_SCHEMA_VERSION:
+            if d.get("stage2_schema_version") in _ACCEPTED_SCHEMA_VERSIONS:
                 results.append(d)
         except Exception:  # noqa: BLE001
             pass
@@ -334,6 +341,9 @@ def aggregate(run_dir: Path) -> dict:
                 DETECTOR_W_HFTG: _detector_validation_metrics(
                     results, parser_id, DETECTOR_W_HFTG
                 ),
+                DETECTOR_W_TABLE_GEOMETRY_LOSS: _detector_validation_metrics(
+                    results, parser_id, DETECTOR_W_TABLE_GEOMETRY_LOSS
+                ),
             },
             "spearman_readiness_vs_table_extraction": _spearman_analysis(
                 results, parser_id
@@ -422,7 +432,7 @@ def main(argv: list[str] | None = None) -> int:
             f"  fpr={_fmt(fpr)}  rho={_fmt(rho)}"
         )
         # Detector validation quick-print.
-        for det_code in (DETECTOR_W_TABLE_MISSING, DETECTOR_W_HFTG):
+        for det_code in (DETECTOR_W_TABLE_MISSING, DETECTOR_W_HFTG, DETECTOR_W_TABLE_GEOMETRY_LOSS):
             dv = agg["per_parser"][pid]["detector_validation"][det_code]
             d_prec = dv["precision"]
             d_rec = dv["recall"]

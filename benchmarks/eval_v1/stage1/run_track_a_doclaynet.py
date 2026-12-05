@@ -59,7 +59,7 @@ PARSER_ORDER = ["aksharamd-reference", "marker", "docling", "markitdown"]
 # ID 1 = Caption, ID 9 = Table  (see doclaynet_hf.CATEGORY_ID_TO_NAME)
 GT_TABLE_CATEGORY_IDS = {1, 9}  # Caption (1) + Table (9)
 
-STAGE2_SCHEMA_VERSION = "1"
+STAGE2_SCHEMA_VERSION = "2"
 
 
 # ---------------------------------------------------------------------------
@@ -450,6 +450,61 @@ def _parser_extracted_table(markdown: str) -> bool:
     return False
 
 
+def _run_source_geometry_check(markdown: str, pdf_bytes: bytes) -> list[str]:
+    """Call assess_source_candidate() directly; return extra warning codes.
+
+    Bypasses the Compiler adapter guard so the PDF geometry detector fires
+    even though the input artifact is Markdown.  Returns ["W_TABLE_GEOMETRY_LOSS"]
+    if the detector activates; [] on any error or non-activation.
+    """
+    try:
+        import hashlib as _hashlib
+
+        from aksharamd.assessment import (  # noqa: PLC0415
+            CandidateArtifact,
+            DetectorStatus,
+            SourceArtifact,
+            Verdict,
+            assess_source_candidate,
+        )
+
+        md_bytes = markdown.encode("utf-8")
+        pdf_hash = _hashlib.sha256(pdf_bytes).hexdigest()
+        source = SourceArtifact(
+            content_hash=pdf_hash,
+            byte_size=len(pdf_bytes),
+            media_type="application/pdf",
+            logical_id="source",
+            data=pdf_bytes,
+        )
+        candidate = CandidateArtifact(
+            content_hash=_hashlib.sha256(md_bytes).hexdigest(),
+            byte_size=len(md_bytes),
+            media_type="text/markdown",
+            logical_id="candidate",
+            data=md_bytes,
+            original_source_hash=pdf_hash,
+        )
+        assessment = assess_source_candidate(source=source, candidate=candidate)
+        tbl_det = next(
+            (
+                d
+                for d in assessment.source_comparison.detectors
+                if d.detector_id == "source.pdf_table_structure_retention"
+            ),
+            None,
+        )
+        if (
+            tbl_det is not None
+            and tbl_det.status == DetectorStatus.ACTIVATED
+            and tbl_det.verdict in (Verdict.FAIL, Verdict.CONCERN)
+        ):
+            return ["W_TABLE_GEOMETRY_LOSS"]
+    except Exception:  # noqa: BLE001
+        pass
+    return []
+
+
 def _run_readiness_scorer(
     markdown: str,
     canonical_id: str,
@@ -502,6 +557,7 @@ def _write_stage2_result(
     warning_codes: list[str],
     execution_status: str,
     defect_reason: str | None,
+    execution_mode: str = "v1_markdown_only",
 ) -> Path:
     result = {
         "stage2_schema_version": STAGE2_SCHEMA_VERSION,
@@ -514,6 +570,7 @@ def _write_stage2_result(
         "warning_codes": warning_codes,
         "execution_status": execution_status,
         "defect_reason": defect_reason,
+        "execution_mode": execution_mode,
     }
     out_path = pair_dir / "stage2_doclaynet_result.json"
     pair_dir.mkdir(parents=True, exist_ok=True)
@@ -535,7 +592,7 @@ class PairResult:
     harness_detail: str | None = None
 
 
-def run(*, resume: bool = True) -> bool:
+def run(*, resume: bool = True, source_aware: bool = False) -> bool:
     print("=== TRACK A DocLayNet ===")
     print(f"  resume={resume}")
     print()
@@ -828,6 +885,7 @@ def run(*, resume: bool = True) -> bool:
                     doc_category=doc_category,
                     exit_status=exit_status,
                     defect_reason=defect_reason,
+                    source_aware=source_aware,
                 )
     finally:
         _teardown_firewall(firewall_backend, rule_name)
@@ -878,6 +936,7 @@ def _run_stage2_for_pair(
     doc_category: str,
     exit_status: str,
     defect_reason: str | None,
+    source_aware: bool = False,
 ) -> None:
     """Score one (page, parser) pair for Stage 2 and write the result file."""
     s2_path = pair_dir / "stage2_doclaynet_result.json"
@@ -924,6 +983,27 @@ def _run_stage2_for_pair(
     extracted = _parser_extracted_table(markdown)
     readiness_score, warning_codes = _run_readiness_scorer(markdown, canonical_id)
 
+    exec_mode = "v1_markdown_only"
+    if source_aware:
+        try:
+            pdf_path = dl_adapter.acquire(page_hash)
+            pdf_bytes = pdf_path.read_bytes()
+            geometry_codes = _run_source_geometry_check(markdown, pdf_bytes)
+            if geometry_codes:
+                warning_codes = list(warning_codes) + [
+                    c for c in geometry_codes if c not in warning_codes
+                ]
+                # Apply cap: W_TABLE_GEOMETRY_LOSS caps readiness score at 0.69.
+                if (
+                    "W_TABLE_GEOMETRY_LOSS" in geometry_codes
+                    and readiness_score is not None
+                    and readiness_score > 0.69
+                ):
+                    readiness_score = 0.69
+            exec_mode = "v2_source_aware"
+        except Exception:  # noqa: BLE001
+            exec_mode = "v2_source_aware_pdf_failed"
+
     _write_stage2_result(
         pair_dir,
         canonical_id=canonical_id,
@@ -935,6 +1015,7 @@ def _run_stage2_for_pair(
         warning_codes=warning_codes,
         execution_status="EXECUTED",
         defect_reason=None,
+        execution_mode=exec_mode,
     )
 
 
@@ -945,8 +1026,17 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="Re-run all invocations even if validated records exist.",
     )
+    p.add_argument(
+        "--source-aware",
+        action="store_true",
+        help=(
+            "Enable source-aware scoring: acquire the source PDF for each page "
+            "and run the PDF geometry detector (W_TABLE_GEOMETRY_LOSS) directly, "
+            "bypassing the Compiler adapter guard."
+        ),
+    )
     args = p.parse_args(argv)
-    passed = run(resume=not args.no_resume)
+    passed = run(resume=not args.no_resume, source_aware=args.source_aware)
     return 0 if passed else 1
 
 
