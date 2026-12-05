@@ -394,8 +394,14 @@ def _validate_resume_record(
     canonical_id: str,
     parser_id: str,
     manifest_sha: str,
+    trust_stage1: bool = False,
 ) -> tuple[bool, str]:
-    """Return (skip, reason).  skip=True means the record is valid to reuse."""
+    """Return (skip, reason).  skip=True means the record is valid to reuse.
+
+    When trust_stage1=True the manifest SHA check is skipped.  Use this when
+    the manifest metadata changed (e.g. scoring_policy_version bump) but the
+    page selection is identical and Stage 1 parser outputs are trusted as-is.
+    """
     try:
         d = json.loads(path.read_text(encoding="utf-8"))
     except Exception as exc:  # noqa: BLE001
@@ -410,7 +416,7 @@ def _validate_resume_record(
             f"parser_id mismatch: "
             f"record={d.get('parser_id')!r} != expected={parser_id!r}"
         )
-    if d.get("stage1_execution_manifest_sha256") != manifest_sha:
+    if not trust_stage1 and d.get("stage1_execution_manifest_sha256") != manifest_sha:
         return False, (
             f"manifest SHA mismatch: "
             f"record={str(d.get('stage1_execution_manifest_sha256'))[:16]}… "
@@ -592,7 +598,7 @@ class PairResult:
     harness_detail: str | None = None
 
 
-def run(*, resume: bool = True, source_aware: bool = False) -> bool:
+def run(*, resume: bool = True, source_aware: bool = False, no_network_isolation: bool = False, trust_stage1: bool = False) -> bool:
     print("=== TRACK A DocLayNet ===")
     print(f"  resume={resume}")
     print()
@@ -644,8 +650,13 @@ def run(*, resume: bool = True, source_aware: bool = False) -> bool:
 
     # --- Step 3: run Stage 1 + Stage 2 ---
     print("[3/4] Running (Stage 1 + Stage 2) ...")
-    print("[3a]  Establishing network isolation (Windows Firewall) ...")
-    firewall_backend, rule_name = _setup_firewall()
+    if no_network_isolation:
+        print("[3a]  Network isolation skipped (--no-network-isolation).")
+        firewall_backend = None
+        rule_name = ""
+    else:
+        print("[3a]  Establishing network isolation (Windows Firewall) ...")
+        firewall_backend, rule_name = _setup_firewall()
     print()
 
     adapters = _build_adapters(model_artifact_shas)
@@ -709,6 +720,7 @@ def run(*, resume: bool = True, source_aware: bool = False) -> bool:
                         canonical_id=canonical_id,
                         parser_id=parser_id,
                         manifest_sha=manifest_sha,
+                        trust_stage1=trust_stage1,
                     )
                     if skip:
                         existing = json.loads(
@@ -743,6 +755,7 @@ def run(*, resume: bool = True, source_aware: bool = False) -> bool:
                                 doc_category=doc_category,
                                 exit_status=ex_status,
                                 defect_reason=existing.get("defect_reason"),
+                                source_aware=source_aware,
                             )
                         continue
                     else:
@@ -888,7 +901,8 @@ def run(*, resume: bool = True, source_aware: bool = False) -> bool:
                     source_aware=source_aware,
                 )
     finally:
-        _teardown_firewall(firewall_backend, rule_name)
+        if firewall_backend is not None:
+            _teardown_firewall(firewall_backend, rule_name)
 
     # --- Step 4: summary ---
     print()
@@ -1035,8 +1049,32 @@ def main(argv: list[str] | None = None) -> int:
             "bypassing the Compiler adapter guard."
         ),
     )
+    p.add_argument(
+        "--no-network-isolation",
+        action="store_true",
+        help=(
+            "Skip Windows Firewall egress-block setup. Safe when Stage 1 is fully "
+            "cached (all execution_record.json present) and only Stage 2 re-scoring "
+            "is needed. Requires no elevated privileges."
+        ),
+    )
+    p.add_argument(
+        "--trust-stage1",
+        action="store_true",
+        help=(
+            "Trust existing Stage 1 execution_record.json files even if their "
+            "manifest SHA does not match the current pinned SHA. Use when the "
+            "manifest metadata changed (e.g. scoring_policy_version bump) but "
+            "the page selection is identical and you only want to re-run Stage 2."
+        ),
+    )
     args = p.parse_args(argv)
-    passed = run(resume=not args.no_resume, source_aware=args.source_aware)
+    passed = run(
+        resume=not args.no_resume,
+        source_aware=args.source_aware,
+        no_network_isolation=args.no_network_isolation,
+        trust_stage1=args.trust_stage1,
+    )
     return 0 if passed else 1
 
 
