@@ -335,19 +335,18 @@ class TestNonAlertingWarningsDoNotCap:
 # ── SCORING_POLICY_VERSION receipt ────────────────────────────────────────────
 
 class TestScoringPolicyVersionReceipt:
-    def test_version_is_1_11(self):
-        assert SCORING_POLICY_VERSION == "1.11", (
-            "SCORING_POLICY_VERSION was bumped to 1.11 for Cycle 1 "
-            "severity tier annotations — annotates all 30 SCORING_POLICY "
-            "rules with critical/major/minor/benign tiers from ParseBench-2 "
-            "taxonomy and adds informational severity_cap to ReadinessResult. "
+    def test_version_is_1_12(self):
+        assert SCORING_POLICY_VERSION == "1.12", (
+            "SCORING_POLICY_VERSION was bumped to 1.12 for Cycle 2 "
+            "severity cap enforcement — severity_cap now constrains the "
+            "final readiness score via min(raw_score, severity_cap). "
             "Any subsequent policy change must bump it again."
         )
 
     def test_receipt_carries_version(self):
         result = compute_confidence(_clean_pdf_ctx())
         assert result.scoring_policy_version == SCORING_POLICY_VERSION
-        assert result.scoring_policy_version == "1.11"
+        assert result.scoring_policy_version == "1.12"
 
     def test_capped_result_still_carries_version(self):
         ctx = _clean_pdf_ctx(
@@ -361,7 +360,7 @@ class TestScoringPolicyVersionReceipt:
             },
         )
         result = compute_confidence(ctx)
-        assert result.scoring_policy_version == "1.11"
+        assert result.scoring_policy_version == "1.12"
 
 
 # ── W_IMAGE_ONLY_TEXT_BAR_FAIL — cap at 69 (RISKY) ────────────────────────────

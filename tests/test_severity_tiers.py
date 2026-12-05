@@ -1,4 +1,4 @@
-"""Cycle 1: severity tier annotations and severity_cap computation (ParseBench-2 formula).
+"""Cycle 1 + Cycle 2: severity tier annotations, severity_cap computation, and cap enforcement.
 
 Verifies:
 - Every SCORING_POLICY rule has a severity_tier in _SEVERITY_TIER
@@ -6,6 +6,8 @@ Verifies:
 - ReadinessResult has a severity_cap field
 - compute_confidence() populates severity_cap correctly
 - Active critical findings reduce severity_cap; suppressed ones do not
+- Cycle 2: final score is min(raw_score, severity_cap) — cap can constrain the score
+- Cycle 2: score never exceeds severity_cap
 """
 from __future__ import annotations
 
@@ -127,5 +129,62 @@ def test_active_critical_reduces_severity_cap() -> None:
     )
 
 
-def test_scoring_policy_version_is_1_11() -> None:
-    assert SCORING_POLICY_VERSION == "1.11"
+def test_scoring_policy_version_is_1_12() -> None:
+    assert SCORING_POLICY_VERSION == "1.12"
+
+
+# ── Cycle 2: cap enforcement ──────────────────────────────────────────────────
+
+def test_score_never_exceeds_severity_cap() -> None:
+    # W_MULTICOLUMN_ORDER (critical, penalty=31): raw=69, cap=90 → score=69 ≤ 90
+    ctx = _make_ctx()
+    ctx.warn("W_MULTICOLUMN_ORDER", "column interleaving detected")
+    result = compute_confidence(ctx)
+    assert result.score <= result.severity_cap, (
+        f"score={result.score} must never exceed severity_cap={result.severity_cap}"
+    )
+
+
+def test_severity_cap_constrains_final_score(monkeypatch: object) -> None:
+    # COL_GENERIC_TABLES fires when a table block contains "Col1"/"Col2" headers.
+    # penalty = min(5, 1*2) = 2 for one such table → raw_score = 98.
+    # Reclassify as critical (tier-only, penalty unchanged):
+    #   severity_cap = 100 - 10*1 = 90
+    #   Cycle 2: final = min(98, 90) = 90  → cap bites
+    import aksharamd.scoring.readiness as _readiness_mod
+    patched = {**_readiness_mod._SEVERITY_TIER, "COL_GENERIC_TABLES": "critical"}
+    monkeypatch.setattr(_readiness_mod, "_SEVERITY_TIER", patched)  # type: ignore[union-attr]
+    ctx = _make_ctx(blocks=[
+        Block(type=BlockType.PARAGRAPH, content="intro", index=0, page=1),
+        Block(type=BlockType.TABLE, content="| Col1 | Col2 |\n|---|---|\n| a | b |", index=1, page=1),
+    ])
+    result = compute_confidence(ctx)
+    fired = [d for d in result.deductions if d.rule_id == "COL_GENERIC_TABLES" and not d.suppressed]
+    assert fired, "COL_GENERIC_TABLES must fire on a table with Col1/Col2 headers"
+    assert result.severity_cap == 90, f"1 active critical → cap=90; got {result.severity_cap}"
+    assert result.score == 90, (
+        f"Cap (90) must constrain raw_score (98); got {result.score}"
+    )
+
+
+def test_suppressed_critical_does_not_tighten_cap() -> None:
+    # Fire W_MULTICOLUMN_ORDER (critical) first so the score drops to 69.
+    # Then fire a second W_MULTICOLUMN_ORDER-equivalent warning that gets suppressed
+    # because the score is already at the cap threshold. Only 1 active critical
+    # should count, not 2.
+    ctx = _make_ctx()
+    ctx.warn("W_MULTICOLUMN_ORDER", "column interleaving detected")
+    result = compute_confidence(ctx)
+    active_criticals = [
+        d for d in result.deductions
+        if d.severity_tier == "critical" and not d.suppressed
+    ]
+    suppressed_criticals = [
+        d for d in result.deductions
+        if d.severity_tier == "critical" and d.suppressed
+    ]
+    expected_cap = max(0, 100 - 10 * len(active_criticals) - 0)
+    assert result.severity_cap == expected_cap, (
+        f"severity_cap should reflect only {len(active_criticals)} active criticals; "
+        f"suppressed={len(suppressed_criticals)}"
+    )

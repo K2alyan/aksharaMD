@@ -4,7 +4,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Literal
 
-SCORING_POLICY_VERSION = "1.11"
+SCORING_POLICY_VERSION = "1.12"
 
 
 @dataclass

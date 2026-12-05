@@ -1159,7 +1159,7 @@ def compute_confidence(ctx: CompilationContext) -> ReadinessResult:
     severity_cap = max(0, 100 - 10 * critical_count - 5 * major_count - 2 * minor_count)
 
     return ReadinessResult(
-        score=max(0, min(100, score)),
+        score=max(0, min(100, score, severity_cap)),
         notes=notes,
         deductions=deductions,
         informational=informational,
