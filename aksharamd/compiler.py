@@ -1297,6 +1297,84 @@ class Compiler:
                 ocr_repetition_signals=_safety_signals,
             )
 
+            # 8.5 Source-grounded table geometry check (PDF only).
+            # Calls assess_source_candidate() to find tables in the PDF layout
+            # layer that are absent or mismatched in the extracted markdown.
+            # Writes W_TABLE_GEOMETRY_LOSS so compute_confidence() can cap the
+            # score. Wrapped in try/except — a failed assessment never blocks
+            # the compile; logged at DEBUG for auditability.
+            if (
+                ctx.document is not None
+                and ctx.document.file_type == "pdf"
+                and not getattr(ctx, "parser_provided_via_adapter", False)
+            ):
+                _sc_pdf_bytes = ctx.raw_bytes()
+                if _sc_pdf_bytes is not None and ctx.capture_id:
+                    try:
+                        from .assessment import (
+                            CandidateArtifact,
+                            DetectorStatus,
+                            SourceArtifact,
+                            Verdict,
+                            assess_source_candidate,
+                        )
+                        _sc_md = "\n\n".join(
+                            b.content for b in ctx.document.blocks if b.content
+                        ).encode("utf-8")
+                        _sc_source = SourceArtifact(
+                            content_hash=ctx.capture_id,
+                            byte_size=len(_sc_pdf_bytes),
+                            media_type="application/pdf",
+                            logical_id=ctx.source or "source",
+                            data=_sc_pdf_bytes,
+                        )
+                        _sc_candidate = CandidateArtifact(
+                            content_hash=hashlib.sha256(_sc_md).hexdigest(),
+                            byte_size=len(_sc_md),
+                            media_type="text/markdown",
+                            logical_id=ctx.source or "candidate",
+                            data=_sc_md,
+                            original_source_hash=ctx.capture_id,
+                        )
+                        _sc_assessment = assess_source_candidate(
+                            source=_sc_source, candidate=_sc_candidate,
+                        )
+                        _tbl_det = next(
+                            (
+                                d for d in _sc_assessment.source_comparison.detectors
+                                if d.detector_id == "source.pdf_table_structure_retention"
+                            ),
+                            None,
+                        )
+                        if (
+                            _tbl_det is not None
+                            and _tbl_det.status == DetectorStatus.ACTIVATED
+                            and _tbl_det.verdict in (Verdict.FAIL, Verdict.CONCERN)
+                        ):
+                            _tbl_ev = _tbl_det.raw_evidence or {}
+                            ctx.document.metadata["table_geometry_diagnostics"] = {
+                                "source_table_count": _tbl_ev.get("source_table_count", 0),
+                                "matched_source_table_count": _tbl_ev.get("matched_source_table_count", 0),
+                                "candidate_markdown_table_count": _tbl_ev.get("candidate_markdown_table_count", 0),
+                                "verdict": str(_tbl_det.verdict),
+                                "finding_codes": list(_tbl_det.finding_codes or []),
+                                "warning_maturity": "candidate",
+                            }
+                            _tgl_src = _tbl_ev.get("source_table_count", 0)
+                            _tgl_matched = _tbl_ev.get("matched_source_table_count", 0)
+                            ctx.warn(
+                                "W_TABLE_GEOMETRY_LOSS",
+                                (
+                                    f"PDF contains {_tgl_src} detected table(s) but only "
+                                    f"{_tgl_matched} matched in the extracted markdown — "
+                                    f"geometric structure loss detected."
+                                ),
+                            )
+                    except Exception:
+                        logger.debug(
+                            "Source-candidate table geometry check failed", exc_info=True,
+                        )
+
             # 9. Extraction Confidence Score
             from .models.manifest import _quality_band
             confidence = compute_confidence(ctx)

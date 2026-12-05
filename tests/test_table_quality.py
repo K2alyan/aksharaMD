@@ -708,9 +708,10 @@ def test_scoring_policy_version_unchanged():
     # content, PDF-only). Crown-jewel geometric cross-reference detector
     # that catches silently dropped pages/sections by comparing PDF
     # text-layer word count against parsed markdown word count.
-    # Bumped 1.11 -> 1.12 by Cycle 2 severity cap enforcement: severity_cap
-    # now constrains the final readiness score via min(raw_score, severity_cap).
+    # Bumped 1.12 -> 1.13 by Cycle 3b: W_TABLE_GEOMETRY_LOSS wired via
+    # assess_source_candidate() in the compiler; caps score at 69 when
+    # geometric table structure is lost in extracted markdown.
     # Any subsequent policy change must bump this again.
     # See docs/calibration/SCORING_POLICY.md.
     from aksharamd.scoring import SCORING_POLICY_VERSION
-    assert SCORING_POLICY_VERSION == "1.12"
+    assert SCORING_POLICY_VERSION == "1.13"
