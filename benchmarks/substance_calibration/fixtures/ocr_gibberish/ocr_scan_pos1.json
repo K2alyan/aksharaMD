@@ -1,0 +1,8 @@
+{
+  "document_id": "ocr_scan_pos1",
+  "fixture_class": "ocr_gibberish",
+  "is_negative": false,
+  "expected_rules": ["W_GIBBERISH"],
+  "expected_pages": [1],
+  "notes": "Financial report with mojibake byte fragments (Ã), symbol junk (¤¤¤, §§§, †††, ###), and extreme character-repetition runs (aaaaaaa) — the failure modes P2's pattern-based W_GIBBERISH detector catches. Prior fixture used letter-substitution OCR corruption (rn->m, cl->d) which requires a language-model approach and is deferred to a future P2 v2 detector. Rewrite noted in the P2 PR body."
+}

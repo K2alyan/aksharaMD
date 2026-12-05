@@ -9,6 +9,8 @@ records (including suppressed ones), and human-readable notes.
 """
 from __future__ import annotations
 
+from typing import Literal
+
 from ..context import CompilationContext
 from ..models.block import Block, BlockType
 from .models import (
@@ -20,6 +22,26 @@ from .models import (
 
 # Backward-compat re-export
 ConfidenceResult = ReadinessResult
+
+_SEVERITY_TIER: dict[str, Literal["critical", "major", "minor", "benign"]] = {
+    "W_MULTICOLUMN_ORDER": "critical", "NEAR_EMPTY_OUTPUT": "critical",
+    "GLYPH_ARTIFACTS": "critical", "W_IMAGE_ONLY_TEXT_BAR_FAIL": "critical",
+    "W_ENCODING_ARTIFACTS": "critical", "W_GIBBERISH": "critical",
+    "W_DROPPED_CONTENT": "critical",
+    "OCR_REQUIRED": "major", "OCR_ATTEMPTED_SPARSE": "major",
+    "LOW_TEXT_DENSITY": "major", "W_TABLE_MISSING": "major",
+    "W_TABLE_GEOMETRY_LOSS": "major",
+    "IMAGE_PLACEHOLDER_NO_FALLBACK": "major", "MISSING_PAGE": "major",
+    "REPEATED_CONTENT": "major", "W_PLACEHOLDER_STUB": "major",
+    "PARSE_ERRORS": "minor", "LARGE_BLOCK": "minor", "HEADING_ISSUES": "minor",
+    "NO_HEADINGS_MULTIPAGE": "minor", "COL_GENERIC_TABLES": "minor",
+    "TOKEN_BLOAT": "minor", "W_HEADER_FOOTER_TABLE_GARBLED": "minor",
+    "W_TABLE_EXPECTED_NOT_EXTRACTED": "minor", "NO_TEXT_IN_IMAGE": "minor",
+    "IMAGE_PLACEHOLDER_WITH_ASSETS": "benign",
+    "AUTO_OCR_BACKEND_SELECTED": "benign", "AUTO_OCR_BACKEND_FALLBACK": "benign",
+    "W_PDF_ATTACHMENT_IGNORED": "benign", "W_DETECTOR_TIMEOUT": "benign",
+    "FORMAT_BASELINE": "benign",
+}
 
 # ── Format-quality baselines ───────────────────────────────────────────────────
 # Starting confidence before any signal-based adjustments. Reflects how lossy
@@ -114,6 +136,7 @@ def compute_confidence(ctx: CompilationContext) -> ReadinessResult:
                 metric_value=float(len(errors)),
                 threshold=1.0,
             ),
+            severity_tier=_SEVERITY_TIER.get("PARSE_ERRORS"),
         ))
 
     # Missing pages (PDF/DOCX)
@@ -145,6 +168,7 @@ def compute_confidence(ctx: CompilationContext) -> ReadinessResult:
                 threshold=1.0,
                 extras={"total_pages": doc.pages, "missing_pct": pct},
             ),
+            severity_tier=_SEVERITY_TIER.get("MISSING_PAGE"),
         ))
 
     # Large blocks (likely a parse/merge failure)
@@ -165,6 +189,7 @@ def compute_confidence(ctx: CompilationContext) -> ReadinessResult:
                 metric_value=float(large_blocks),
                 threshold=1.0,
             ),
+            severity_tier=_SEVERITY_TIER.get("LARGE_BLOCK"),
         ))
 
     # Heading hierarchy issues
@@ -184,6 +209,7 @@ def compute_confidence(ctx: CompilationContext) -> ReadinessResult:
                 metric_value=float(heading_issues),
                 threshold=1.0,
             ),
+            severity_tier=_SEVERITY_TIER.get("HEADING_ISSUES"),
         ))
 
     # ── New quality-signal penalties ───────────────────────────────────────────
@@ -232,6 +258,7 @@ def compute_confidence(ctx: CompilationContext) -> ReadinessResult:
                 rule_id="IMAGE_PLACEHOLDER_WITH_ASSETS",
                 description="Image-only page; asset bytes available for multimodal use",
                 penalty=0,
+                severity_tier=_SEVERITY_TIER.get("IMAGE_PLACEHOLDER_WITH_ASSETS"),
             ))
         else:
             effective_penalty = max(0, score - 55)  # compute before capping
@@ -251,6 +278,7 @@ def compute_confidence(ctx: CompilationContext) -> ReadinessResult:
                     metric_value=float(len(placeholder_paragraphs)),
                     threshold=1.0,
                 ),
+                severity_tier=_SEVERITY_TIER.get("IMAGE_PLACEHOLDER_NO_FALLBACK"),
             ))
 
     # Backward-compat shim resolver: return either the populated
@@ -290,6 +318,7 @@ def compute_confidence(ctx: CompilationContext) -> ReadinessResult:
                 threshold=0.0,
                 extras={"image_pages": image_pages, "total_pages": total_pages, "classification": classification},
             ),
+            severity_tier=_SEVERITY_TIER.get("OCR_REQUIRED"),
         ))
 
     # OCR attempted but produced sparse output
@@ -335,6 +364,7 @@ def compute_confidence(ctx: CompilationContext) -> ReadinessResult:
                 threshold=0.0,
                 extras={"image_pages": image_pages, "total_pages": total_pages},
             ),
+            severity_tier=_SEVERITY_TIER.get("OCR_ATTEMPTED_SPARSE"),
         ))
 
     # Near-empty output
@@ -346,6 +376,7 @@ def compute_confidence(ctx: CompilationContext) -> ReadinessResult:
                 penalty=25,
                 suppressed=True,
                 suppression_reason="OCR_REQUIRED or OCR_ATTEMPTED_SPARSE already deducts for missing content",
+                severity_tier=_SEVERITY_TIER.get("NEAR_EMPTY_OUTPUT"),
             ))
         else:
             score -= 25
@@ -357,6 +388,7 @@ def compute_confidence(ctx: CompilationContext) -> ReadinessResult:
                 rule_id="NEAR_EMPTY_OUTPUT",
                 description="Very little text extracted relative to page count",
                 penalty=25,
+                severity_tier=_SEVERITY_TIER.get("NEAR_EMPTY_OUTPUT"),
             ))
 
     # Low text density
@@ -368,6 +400,7 @@ def compute_confidence(ctx: CompilationContext) -> ReadinessResult:
                 penalty=20,
                 suppressed=True,
                 suppression_reason="OCR_REQUIRED or OCR_ATTEMPTED_SPARSE already deducts for missing content",
+                severity_tier=_SEVERITY_TIER.get("LOW_TEXT_DENSITY"),
             ))
         else:
             score -= 20
@@ -379,6 +412,7 @@ def compute_confidence(ctx: CompilationContext) -> ReadinessResult:
                 rule_id="LOW_TEXT_DENSITY",
                 description="Low text density",
                 penalty=20,
+                severity_tier=_SEVERITY_TIER.get("LOW_TEXT_DENSITY"),
             ))
 
     # CID glyph artifacts
@@ -392,6 +426,7 @@ def compute_confidence(ctx: CompilationContext) -> ReadinessResult:
             rule_id="GLYPH_ARTIFACTS",
             description="CID glyph artifacts — non-embedded fonts; text likely garbled",
             penalty=25,
+            severity_tier=_SEVERITY_TIER.get("GLYPH_ARTIFACTS"),
         ))
 
     # Repeated content
@@ -405,6 +440,7 @@ def compute_confidence(ctx: CompilationContext) -> ReadinessResult:
             rule_id="REPEATED_CONTENT",
             description="Repeated content lines — boilerplate not fully removed",
             penalty=8,
+            severity_tier=_SEVERITY_TIER.get("REPEATED_CONTENT"),
         ))
 
     # Token bloat
@@ -418,6 +454,7 @@ def compute_confidence(ctx: CompilationContext) -> ReadinessResult:
             rule_id="TOKEN_BLOAT",
             description="Unusually high token count per page",
             penalty=8,
+            severity_tier=_SEVERITY_TIER.get("TOKEN_BLOAT"),
         ))
 
     # ── Structural signals ─────────────────────────────────────────────────────
@@ -438,6 +475,7 @@ def compute_confidence(ctx: CompilationContext) -> ReadinessResult:
                 threshold=1.0,
                 extras={"pages": doc.pages},
             ),
+            severity_tier=_SEVERITY_TIER.get("NO_HEADINGS_MULTIPAGE"),
         ))
 
     # ── Positive observations (notes only, no score change) ───────────────────
@@ -481,6 +519,7 @@ def compute_confidence(ctx: CompilationContext) -> ReadinessResult:
                     metric_value=float(col_generic),
                     threshold=1.0,
                 ),
+                severity_tier=_SEVERITY_TIER.get("COL_GENERIC_TABLES"),
             ))
         else:
             notes.append(f"{len(tables)} table(s) extracted with named columns.")
@@ -552,6 +591,7 @@ def compute_confidence(ctx: CompilationContext) -> ReadinessResult:
                 description="Image file has no extractable text",
                 penalty=10,
                 evidence=ReadinessEvidence(metric_name="paragraph_count", metric_value=0.0, threshold=1.0),
+                severity_tier=_SEVERITY_TIER.get("NO_TEXT_IN_IMAGE"),
             ))
         else:
             notes.append("Text extracted via OCR (Tesseract). Accuracy depends on image quality and font clarity.")
@@ -584,6 +624,7 @@ def compute_confidence(ctx: CompilationContext) -> ReadinessResult:
                     metric_value=float(len(problem_pages)),
                     threshold=1.0,
                 ),
+                severity_tier=_SEVERITY_TIER.get("W_MULTICOLUMN_ORDER"),
             ))
         else:
             deductions.append(DeductionRecord(
@@ -598,6 +639,7 @@ def compute_confidence(ctx: CompilationContext) -> ReadinessResult:
                     metric_value=float(len(problem_pages)),
                     threshold=1.0,
                 ),
+                severity_tier=_SEVERITY_TIER.get("W_MULTICOLUMN_ORDER"),
             ))
 
     # W_HEADER_FOOTER_TABLE_GARBLED — score cap at 84 (top of OK band).
@@ -630,6 +672,7 @@ def compute_confidence(ctx: CompilationContext) -> ReadinessResult:
                     metric_value=float(len(problem_tables)),
                     threshold=1.0,
                 ),
+                severity_tier=_SEVERITY_TIER.get("W_HEADER_FOOTER_TABLE_GARBLED"),
             ))
         else:
             deductions.append(DeductionRecord(
@@ -644,6 +687,7 @@ def compute_confidence(ctx: CompilationContext) -> ReadinessResult:
                     metric_value=float(len(problem_tables)),
                     threshold=1.0,
                 ),
+                severity_tier=_SEVERITY_TIER.get("W_HEADER_FOOTER_TABLE_GARBLED"),
             ))
 
     # W_TABLE_MISSING — score cap at 69 (RISKY band).
@@ -677,6 +721,7 @@ def compute_confidence(ctx: CompilationContext) -> ReadinessResult:
                     threshold=3.0,
                     extras={"total_leader_dot_matches": int(total_matches)},
                 ),
+                severity_tier=_SEVERITY_TIER.get("W_TABLE_MISSING"),
             ))
         else:
             deductions.append(DeductionRecord(
@@ -692,6 +737,74 @@ def compute_confidence(ctx: CompilationContext) -> ReadinessResult:
                     threshold=3.0,
                     extras={"total_leader_dot_matches": int(total_matches)},
                 ),
+                severity_tier=_SEVERITY_TIER.get("W_TABLE_MISSING"),
+            ))
+
+    # W_TABLE_GEOMETRY_LOSS — score cap at 69 (RISKY band).
+    # Rationale: geometric detection from assess_source_candidate() found tables
+    # in the PDF's layout layer absent or mismatched in extracted markdown.
+    # Higher-precision signal than leader-dot heuristics (PyMuPDF draws explicit
+    # bounding boxes; a miss means the parser skipped a confirmed table). Fires
+    # independently of W_TABLE_MISSING — both apply the same 69 cap; because
+    # score = min(score, cap), duplicate application is idempotent.
+    # See docs/calibration/SCORING_POLICY.md for the cap decision.
+    _TGL_CAP = 69
+    if warnings_by_code.get("W_TABLE_GEOMETRY_LOSS", 0):
+        tgl_diag = doc.metadata.get("table_geometry_diagnostics", {})
+        tgl_maturity = tgl_diag.get("warning_maturity", "")
+        source_table_count = tgl_diag.get("source_table_count", 0)
+        matched = tgl_diag.get("matched_source_table_count", 0)
+        candidate_count = tgl_diag.get("candidate_markdown_table_count", 0)
+        if score > _TGL_CAP:
+            effective_penalty = score - _TGL_CAP
+            score = _TGL_CAP
+            notes.append(
+                f"PDF contains {source_table_count} geometrically detected table(s) but only "
+                f"{matched} matched in extracted markdown. Score capped at {_TGL_CAP} "
+                "(RISKY band). [W_TABLE_GEOMETRY_LOSS]"
+            )
+            deductions.append(DeductionRecord(
+                rule_id="W_TABLE_GEOMETRY_LOSS",
+                description=(
+                    f"Geometric table loss ({source_table_count} in PDF, "
+                    f"{matched} matched); score capped at {_TGL_CAP}"
+                ),
+                penalty=effective_penalty,
+                maturity=tgl_maturity,
+                evidence=ReadinessEvidence(
+                    metric_name="matched_source_table_count",
+                    metric_value=float(matched),
+                    threshold=float(source_table_count),
+                    extras={
+                        "source_table_count": int(source_table_count),
+                        "matched_source_table_count": int(matched),
+                        "candidate_markdown_table_count": int(candidate_count),
+                    },
+                ),
+                severity_tier=_SEVERITY_TIER.get("W_TABLE_GEOMETRY_LOSS"),
+            ))
+        else:
+            deductions.append(DeductionRecord(
+                rule_id="W_TABLE_GEOMETRY_LOSS",
+                description=(
+                    f"Geometric table loss ({source_table_count} in PDF, "
+                    f"{matched} matched); cap ({_TGL_CAP}) did not apply"
+                ),
+                penalty=0,
+                suppressed=True,
+                suppression_reason=f"score already <= {_TGL_CAP}",
+                maturity=tgl_maturity,
+                evidence=ReadinessEvidence(
+                    metric_name="matched_source_table_count",
+                    metric_value=float(matched),
+                    threshold=float(source_table_count),
+                    extras={
+                        "source_table_count": int(source_table_count),
+                        "matched_source_table_count": int(matched),
+                        "candidate_markdown_table_count": int(candidate_count),
+                    },
+                ),
+                severity_tier=_SEVERITY_TIER.get("W_TABLE_GEOMETRY_LOSS"),
             ))
 
     # W_ENCODING_ARTIFACTS — score cap at 69 (RISKY band).
@@ -725,6 +838,7 @@ def compute_confidence(ctx: CompilationContext) -> ReadinessResult:
                     threshold=3.0,
                     extras={"mojibake_density": float(mojibake_density)},
                 ),
+                severity_tier=_SEVERITY_TIER.get("W_ENCODING_ARTIFACTS"),
             ))
         else:
             deductions.append(DeductionRecord(
@@ -740,6 +854,208 @@ def compute_confidence(ctx: CompilationContext) -> ReadinessResult:
                     threshold=3.0,
                     extras={"mojibake_density": float(mojibake_density)},
                 ),
+                severity_tier=_SEVERITY_TIER.get("W_ENCODING_ARTIFACTS"),
+            ))
+
+    # W_PLACEHOLDER_STUB — score cap at 84 (top of OK band).
+    # Rationale: experimental-maturity signal (P1.1 detector). Pattern-based
+    # detection reports a LOWER BOUND on stub content (per arXiv 2605.07293);
+    # bracketed placeholders, extraction stubs (<figure>, [Image omitted]),
+    # LLM refusal fingerprints, and underscored form blanks all indicate the
+    # extracted output contains stub or placeholder text where real content
+    # was expected. Softer cap than the RISKY-band signals (69) while the
+    # evidence base grows — the P0.5 corpus is 1 positive + 1 negative per
+    # class, promoted from experimental to candidate once broader
+    # calibration lands. Same treatment as W_HEADER_FOOTER_TABLE_GARBLED
+    # for experimental-maturity signals.
+    # See docs/calibration/SCORING_POLICY.md for the cap decision.
+    _PS_CAP = 84
+    if warnings_by_code.get("W_PLACEHOLDER_STUB", 0):
+        ps_diag = doc.metadata.get("placeholder_stub_diagnostics", {})
+        ps_maturity = ps_diag.get("warning_maturity", "")
+        bracket_count = ps_diag.get("bracket_count", 0)
+        extraction_stub_count = ps_diag.get("extraction_stub_count", 0)
+        refusal_count = ps_diag.get("refusal_count", 0)
+        underscore_run_count = ps_diag.get("underscore_run_count", 0)
+        fired_triggers = ps_diag.get("fired_triggers", [])
+        if score > _PS_CAP:
+            effective_penalty = score - _PS_CAP
+            score = _PS_CAP
+            notes.append(
+                "Placeholder or stub content detected in extracted output — "
+                "the extracted markdown contains at-least-N stub markers where "
+                f"real content was expected. Score capped at {_PS_CAP} "
+                "(top of OK band). [W_PLACEHOLDER_STUB]"
+            )
+            deductions.append(DeductionRecord(
+                rule_id="W_PLACEHOLDER_STUB",
+                description=f"Placeholder/stub content; score capped at {_PS_CAP}",
+                penalty=effective_penalty,
+                maturity=ps_maturity,
+                evidence=ReadinessEvidence(
+                    metric_name="fired_trigger_count",
+                    metric_value=float(len(fired_triggers)),
+                    threshold=1.0,
+                    extras={
+                        "bracket_count": int(bracket_count),
+                        "extraction_stub_count": int(extraction_stub_count),
+                        "refusal_count": int(refusal_count),
+                        "underscore_run_count": int(underscore_run_count),
+                        "fired_triggers": list(fired_triggers),
+                    },
+                ),
+                severity_tier=_SEVERITY_TIER.get("W_PLACEHOLDER_STUB"),
+            ))
+        else:
+            deductions.append(DeductionRecord(
+                rule_id="W_PLACEHOLDER_STUB",
+                description=f"Placeholder/stub content; cap ({_PS_CAP}) did not apply",
+                penalty=0,
+                suppressed=True,
+                suppression_reason=f"score already <= {_PS_CAP}",
+                maturity=ps_maturity,
+                evidence=ReadinessEvidence(
+                    metric_name="fired_trigger_count",
+                    metric_value=float(len(fired_triggers)),
+                    threshold=1.0,
+                    extras={
+                        "bracket_count": int(bracket_count),
+                        "extraction_stub_count": int(extraction_stub_count),
+                        "refusal_count": int(refusal_count),
+                        "underscore_run_count": int(underscore_run_count),
+                        "fired_triggers": list(fired_triggers),
+                    },
+                ),
+                severity_tier=_SEVERITY_TIER.get("W_PLACEHOLDER_STUB"),
+            ))
+
+    # W_DROPPED_CONTENT — score cap at 69 (RISKY band).
+    # Rationale: crown-jewel Phase 3 detector. Cross-references PDF text
+    # layer against parsed markdown; a ratio below 50% is direct evidence
+    # of catastrophic content loss (page or section silently dropped by
+    # the parser). Hard RISKY cap because the signal is unambiguous:
+    # if the markdown has less than half the source text, downstream
+    # RAG or LLM consumers will operate on incomplete data. Skips
+    # scanned PDFs, adapter-provided docs, and small (<100-word) PDFs.
+    # See docs/calibration/SCORING_POLICY.md for the cap decision.
+    _DC_CAP = 69
+    if warnings_by_code.get("W_DROPPED_CONTENT", 0):
+        dc_diag = doc.metadata.get("dropped_content_diagnostics", {})
+        dc_maturity = dc_diag.get("warning_maturity", "")
+        pdf_word_count = dc_diag.get("pdf_word_count", 0)
+        markdown_word_count = dc_diag.get("markdown_word_count", 0)
+        ratio = dc_diag.get("ratio", 0.0)
+        missing_words = dc_diag.get("missing_words", 0)
+        if score > _DC_CAP:
+            effective_penalty = score - _DC_CAP
+            score = _DC_CAP
+            notes.append(
+                "Parsed markdown retains less than half the source PDF's "
+                f"word count ({markdown_word_count}/{pdf_word_count}, "
+                f"{ratio:.1%}). At least {missing_words} words appear to "
+                f"have been silently dropped. Score capped at {_DC_CAP} "
+                "(RISKY band). [W_DROPPED_CONTENT]"
+            )
+            deductions.append(DeductionRecord(
+                rule_id="W_DROPPED_CONTENT",
+                description=f"Dropped content ({ratio:.1%}); score capped at {_DC_CAP}",
+                penalty=effective_penalty,
+                maturity=dc_maturity,
+                evidence=ReadinessEvidence(
+                    metric_name="markdown_pdf_word_ratio",
+                    metric_value=float(ratio),
+                    threshold=0.5,
+                    extras={
+                        "pdf_word_count": int(pdf_word_count),
+                        "markdown_word_count": int(markdown_word_count),
+                        "missing_words": int(missing_words),
+                    },
+                ),
+                severity_tier=_SEVERITY_TIER.get("W_DROPPED_CONTENT"),
+            ))
+        else:
+            deductions.append(DeductionRecord(
+                rule_id="W_DROPPED_CONTENT",
+                description=f"Dropped content ({ratio:.1%}); cap ({_DC_CAP}) did not apply",
+                penalty=0,
+                suppressed=True,
+                suppression_reason=f"score already <= {_DC_CAP}",
+                maturity=dc_maturity,
+                evidence=ReadinessEvidence(
+                    metric_name="markdown_pdf_word_ratio",
+                    metric_value=float(ratio),
+                    threshold=0.5,
+                    extras={
+                        "pdf_word_count": int(pdf_word_count),
+                        "markdown_word_count": int(markdown_word_count),
+                        "missing_words": int(missing_words),
+                    },
+                ),
+                severity_tier=_SEVERITY_TIER.get("W_DROPPED_CONTENT"),
+            ))
+
+    # W_GIBBERISH — score cap at 84 (top of OK band).
+    # Rationale: experimental-maturity signal (P2 pattern-based detector).
+    # Non-standard character density or extreme repetition runs indicate
+    # the parser produced non-linguistic content. Softer cap than the
+    # RISKY-band signals (69) — the detector does NOT catch letter-
+    # substitution OCR corruption (deferred to language-model P2 v2), so
+    # it under-reports and a hard RISKY cap would be too aggressive.
+    # Same treatment as W_PLACEHOLDER_STUB for experimental signals.
+    # See docs/calibration/SCORING_POLICY.md for the cap decision.
+    _GIB_CAP = 84
+    if warnings_by_code.get("W_GIBBERISH", 0):
+        gib_diag = doc.metadata.get("gibberish_diagnostics", {})
+        gib_maturity = gib_diag.get("warning_maturity", "")
+        non_standard_density = gib_diag.get("non_standard_density", 0.0)
+        extreme_run_count = gib_diag.get("extreme_run_count", 0)
+        long_run_count = gib_diag.get("long_run_count", 0)
+        fired_triggers = gib_diag.get("fired_triggers", [])
+        if score > _GIB_CAP:
+            effective_penalty = score - _GIB_CAP
+            score = _GIB_CAP
+            notes.append(
+                "Gibberish content detected in extracted output — the "
+                "output contains at-least-N non-linguistic patterns "
+                f"(mojibake, symbol junk, or extreme repetition). Score "
+                f"capped at {_GIB_CAP} (top of OK band). [W_GIBBERISH]"
+            )
+            deductions.append(DeductionRecord(
+                rule_id="W_GIBBERISH",
+                description=f"Gibberish content; score capped at {_GIB_CAP}",
+                penalty=effective_penalty,
+                maturity=gib_maturity,
+                evidence=ReadinessEvidence(
+                    metric_name="non_standard_density",
+                    metric_value=float(non_standard_density),
+                    threshold=0.15,
+                    extras={
+                        "extreme_run_count": int(extreme_run_count),
+                        "long_run_count": int(long_run_count),
+                        "fired_triggers": list(fired_triggers),
+                    },
+                ),
+                severity_tier=_SEVERITY_TIER.get("W_GIBBERISH"),
+            ))
+        else:
+            deductions.append(DeductionRecord(
+                rule_id="W_GIBBERISH",
+                description=f"Gibberish content; cap ({_GIB_CAP}) did not apply",
+                penalty=0,
+                suppressed=True,
+                suppression_reason=f"score already <= {_GIB_CAP}",
+                maturity=gib_maturity,
+                evidence=ReadinessEvidence(
+                    metric_name="non_standard_density",
+                    metric_value=float(non_standard_density),
+                    threshold=0.15,
+                    extras={
+                        "extreme_run_count": int(extreme_run_count),
+                        "long_run_count": int(long_run_count),
+                        "fired_triggers": list(fired_triggers),
+                    },
+                ),
+                severity_tier=_SEVERITY_TIER.get("W_GIBBERISH"),
             ))
 
     # W_IMAGE_ONLY_TEXT_BAR_FAIL — score cap at 69 (RISKY band).
@@ -782,6 +1098,7 @@ def compute_confidence(ctx: CompilationContext) -> ReadinessResult:
                         "ocr_available": iotbf_diag.get("ocr_available", False),
                     },
                 ),
+                severity_tier=_SEVERITY_TIER.get("W_IMAGE_ONLY_TEXT_BAR_FAIL"),
             ))
         else:
             deductions.append(DeductionRecord(
@@ -802,6 +1119,7 @@ def compute_confidence(ctx: CompilationContext) -> ReadinessResult:
                         "ocr_available": iotbf_diag.get("ocr_available", False),
                     },
                 ),
+                severity_tier=_SEVERITY_TIER.get("W_IMAGE_ONLY_TEXT_BAR_FAIL"),
             ))
 
     # W_TABLE_EXPECTED_NOT_EXTRACTED — score cap at 84 (top of OK band).
@@ -838,6 +1156,7 @@ def compute_confidence(ctx: CompilationContext) -> ReadinessResult:
                     threshold=1.0,
                     extras={"pages": list(pages_missing)},
                 ),
+                severity_tier=_SEVERITY_TIER.get("W_TABLE_EXPECTED_NOT_EXTRACTED"),
             ))
         else:
             deductions.append(DeductionRecord(
@@ -853,6 +1172,7 @@ def compute_confidence(ctx: CompilationContext) -> ReadinessResult:
                     threshold=1.0,
                     extras={"pages": list(pages_missing)},
                 ),
+                severity_tier=_SEVERITY_TIER.get("W_TABLE_EXPECTED_NOT_EXTRACTED"),
             ))
 
     # Informational: W_PDF_ATTACHMENT_IGNORED (zero penalty)
@@ -868,6 +1188,7 @@ def compute_confidence(ctx: CompilationContext) -> ReadinessResult:
             description=f"PDF contains {att_count} embedded file attachment(s) that were not extracted",
             penalty=0,
             maturity=att_maturity,
+            severity_tier=_SEVERITY_TIER.get("W_PDF_ATTACHMENT_IGNORED"),
         ))
 
     # Informational: AUTO_OCR_BACKEND_SELECTED / AUTO_OCR_BACKEND_FALLBACK
@@ -881,6 +1202,7 @@ def compute_confidence(ctx: CompilationContext) -> ReadinessResult:
             description="Auto Policy v1 selected an OCR backend for this document",
             penalty=0,
             maturity="informational",
+            severity_tier=_SEVERITY_TIER.get("AUTO_OCR_BACKEND_SELECTED"),
         ))
     if warnings_by_code.get("AUTO_OCR_BACKEND_FALLBACK", 0):
         informational.append(DeductionRecord(
@@ -888,6 +1210,7 @@ def compute_confidence(ctx: CompilationContext) -> ReadinessResult:
             description="Auto Policy v1 fell back from the preferred backend to Tesseract",
             penalty=0,
             maturity="informational",
+            severity_tier=_SEVERITY_TIER.get("AUTO_OCR_BACKEND_FALLBACK"),
         ))
 
     # Token efficiency note
@@ -897,12 +1220,19 @@ def compute_confidence(ctx: CompilationContext) -> ReadinessResult:
             pct = round(saved / ctx.original_tokens * 100)
             notes.append(f"Optimiser removed {saved:,} redundant tokens ({pct}%) - headers, footers, duplicates.")
 
+    _all_deductions = deductions + informational
+    critical_count = sum(1 for d in _all_deductions if d.severity_tier == "critical" and not d.suppressed)
+    major_count = sum(1 for d in _all_deductions if d.severity_tier == "major" and not d.suppressed)
+    minor_count = sum(1 for d in _all_deductions if d.severity_tier == "minor" and not d.suppressed)
+    severity_cap = max(0, 100 - 10 * critical_count - 5 * major_count - 2 * minor_count)
+
     return ReadinessResult(
-        score=max(0, min(100, score)),
+        score=max(0, min(100, score, severity_cap)),
         notes=notes,
         deductions=deductions,
         informational=informational,
         scoring_policy_version=SCORING_POLICY_VERSION,
+        severity_cap=severity_cap,
     )
 
 

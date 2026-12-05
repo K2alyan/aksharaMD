@@ -49,6 +49,7 @@ class Manifest(BaseModel):
     headers_removed: int = 0
     footers_removed: int = 0
     readiness_score: int = 0
+    severity_cap: int | None = None
     quality_band: str = ""           # HIGH | OK | RISKY | POOR
     pdf_classification: str = ""    # native_text | scanned | hybrid | table_heavy | layout_heavy | low_confidence
     ocr_available: bool | None = None

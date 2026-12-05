@@ -46,9 +46,12 @@ from .plugins.exporters import markdown as _md_exporter_pkg  # noqa: F401
 from .plugins.exporters import quality_assessment as _quality_assessment_exporter_pkg  # noqa: F401
 from .plugins.exporters.markdown import render_markdown
 from .plugins.optimizers import token as _optimizer_pkg  # noqa: F401
+from .plugins.validators import dropped_content as _dc_validator_pkg  # noqa: F401
 from .plugins.validators import encoding_artifacts as _ea_validator_pkg  # noqa: F401
+from .plugins.validators import gibberish as _gib_validator_pkg  # noqa: F401
 from .plugins.validators import header_footer_table as _hft_validator_pkg  # noqa: F401
 from .plugins.validators import multicolumn as _multicolumn_validator_pkg  # noqa: F401
+from .plugins.validators import placeholder_stub as _ps_validator_pkg  # noqa: F401
 from .plugins.validators import structure as _validator_pkg  # noqa: F401
 from .plugins.validators import table_expectation as _te_validator_pkg  # noqa: F401
 from .plugins.validators import table_missing as _tm_validator_pkg  # noqa: F401
@@ -516,11 +519,20 @@ class Compiler:
         assert adapter is not None  # narrowed by caller
 
         source_path = Path(source)
-        try:
-            source_bytes = source_path.read_bytes()
-        except OSError as exc:
-            ctx.error("PARSE_FAILED", f"Could not read source bytes: {exc}")
-            return False
+        # Reuse the size-gate-populated bytes if _run_pipeline already read
+        # them (the normal path). Only re-read from disk when the field is
+        # empty — e.g. an unusual caller invoking _run_parser_adapter
+        # without going through the size gate. Avoids a duplicate ~50 MB
+        # read on the common large-PDF case.
+        if ctx.raw_source_bytes is not None:
+            source_bytes = ctx.raw_source_bytes
+        else:
+            try:
+                source_bytes = source_path.read_bytes()
+            except OSError as exc:
+                ctx.error("PARSE_FAILED", f"Could not read source bytes: {exc}")
+                return False
+            ctx.raw_source_bytes = source_bytes
 
         # capture_id is the SHA-256 of the raw source bytes computed earlier;
         # fall back to a fresh digest if the file-size gate did not populate it.
@@ -1057,7 +1069,11 @@ class Compiler:
                         f"Set AKSHARAMD_MAX_FILE_BYTES to raise the limit.",
                     )
                     return ctx, stage_timings, t0
-                ctx.capture_id = hashlib.sha256(Path(source).read_bytes()).hexdigest()
+                # Read once, use twice: hash for capture_id, mirror onto ctx
+                # so substance detectors can compare parsed output vs source.
+                _source_bytes = Path(source).read_bytes()
+                ctx.capture_id = hashlib.sha256(_source_bytes).hexdigest()
+                ctx.raw_source_bytes = _source_bytes
             except OSError:
                 pass  # missing file handled by parser with a clearer message
 
@@ -1281,11 +1297,90 @@ class Compiler:
                 ocr_repetition_signals=_safety_signals,
             )
 
+            # 8.5 Source-grounded table geometry check (PDF only).
+            # Calls assess_source_candidate() to find tables in the PDF layout
+            # layer that are absent or mismatched in the extracted markdown.
+            # Writes W_TABLE_GEOMETRY_LOSS so compute_confidence() can cap the
+            # score. Wrapped in try/except — a failed assessment never blocks
+            # the compile; logged at DEBUG for auditability.
+            if (
+                ctx.document is not None
+                and ctx.document.file_type == "pdf"
+                and not getattr(ctx, "parser_provided_via_adapter", False)
+            ):
+                _sc_pdf_bytes = ctx.raw_bytes()
+                if _sc_pdf_bytes is not None and ctx.capture_id:
+                    try:
+                        from .assessment import (
+                            CandidateArtifact,
+                            DetectorStatus,
+                            SourceArtifact,
+                            Verdict,
+                            assess_source_candidate,
+                        )
+                        _sc_md = "\n\n".join(
+                            b.content for b in ctx.document.blocks if b.content
+                        ).encode("utf-8")
+                        _sc_source = SourceArtifact(
+                            content_hash=ctx.capture_id,
+                            byte_size=len(_sc_pdf_bytes),
+                            media_type="application/pdf",
+                            logical_id=ctx.source or "source",
+                            data=_sc_pdf_bytes,
+                        )
+                        _sc_candidate = CandidateArtifact(
+                            content_hash=hashlib.sha256(_sc_md).hexdigest(),
+                            byte_size=len(_sc_md),
+                            media_type="text/markdown",
+                            logical_id=ctx.source or "candidate",
+                            data=_sc_md,
+                            original_source_hash=ctx.capture_id,
+                        )
+                        _sc_assessment = assess_source_candidate(
+                            source=_sc_source, candidate=_sc_candidate,
+                        )
+                        _tbl_det = next(
+                            (
+                                d for d in _sc_assessment.source_comparison.detectors
+                                if d.detector_id == "source.pdf_table_structure_retention"
+                            ),
+                            None,
+                        )
+                        if (
+                            _tbl_det is not None
+                            and _tbl_det.status == DetectorStatus.ACTIVATED
+                            and _tbl_det.verdict in (Verdict.FAIL, Verdict.CONCERN)
+                        ):
+                            _tbl_ev = _tbl_det.raw_evidence or {}
+                            ctx.document.metadata["table_geometry_diagnostics"] = {
+                                "source_table_count": _tbl_ev.get("source_table_count", 0),
+                                "matched_source_table_count": _tbl_ev.get("matched_source_table_count", 0),
+                                "candidate_markdown_table_count": _tbl_ev.get("candidate_markdown_table_count", 0),
+                                "verdict": str(_tbl_det.verdict),
+                                "finding_codes": list(_tbl_det.finding_codes or []),
+                                "warning_maturity": "candidate",
+                            }
+                            _tgl_src = _tbl_ev.get("source_table_count", 0)
+                            _tgl_matched = _tbl_ev.get("matched_source_table_count", 0)
+                            ctx.warn(
+                                "W_TABLE_GEOMETRY_LOSS",
+                                (
+                                    f"PDF contains {_tgl_src} detected table(s) but only "
+                                    f"{_tgl_matched} matched in the extracted markdown — "
+                                    f"geometric structure loss detected."
+                                ),
+                            )
+                    except Exception:
+                        logger.debug(
+                            "Source-candidate table geometry check failed", exc_info=True,
+                        )
+
             # 9. Extraction Confidence Score
             from .models.manifest import _quality_band
             confidence = compute_confidence(ctx)
             ctx.manifest = ctx.manifest.model_copy(update={
                 "readiness_score": confidence.score,
+                "severity_cap": confidence.severity_cap,
                 "quality_band": _quality_band(confidence.score),
                 "confidence_notes": confidence.notes,
                 "deductions": [d.to_dict() for d in confidence.deductions],

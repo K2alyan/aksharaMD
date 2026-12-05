@@ -683,7 +683,35 @@ def test_scoring_policy_version_unchanged():
     # W_ENCODING_ARTIFACTS (2026-08-20).
     # Bumped 1.2 -> 1.3 by Phase 3.5 cap attachment for
     # W_IMAGE_ONLY_TEXT_BAR_FAIL and W_TABLE_EXPECTED_NOT_EXTRACTED
-    # (2026-08-20). Any subsequent policy change must bump this again.
+    # (2026-08-20).
+    # Bumped 1.3 -> 1.4 by P0.4 two-axis ReadinessResult (2026-09-13):
+    # added `category` field to ScoringRule and structural_score /
+    # substance_score computed properties on ReadinessResult.
+    # Bumped 1.4 -> 1.5 by P0.2 DetectorBudget (2026-09-13):
+    # registered W_DETECTOR_TIMEOUT informational rule (meta category).
+    # Bumped 1.5 -> 1.6 by P0 nit bundle (2026-09-13):
+    # renamed ReadinessResult.substance_score to .content_score, and
+    # flipped LARGE_BLOCK + COL_GENERIC_TABLES from content to structural
+    # per checker audit.
+    # Bumped 1.6 -> 1.7 by P1.1 PlaceholderStubValidator (2026-09-13):
+    # registered W_PLACEHOLDER_STUB (experimental, content, detection-only).
+    # Bumped 1.7 -> 1.8 by P1.1 cap wiring (2026-09-13):
+    # W_PLACEHOLDER_STUB now caps at 84 (top of OK band) for experimental
+    # maturity per detection-vs-scoring separation follow-up.
+    # Bumped 1.8 -> 1.9 by P2 GibberishValidator (2026-09-13):
+    # registered W_GIBBERISH with cap at 84 (experimental, content) —
+    # detects mojibake byte fragments, symbol junk, and extreme character
+    # repetition. Letter-substitution OCR corruption is out of scope
+    # (deferred to a future language-model P2 v2 detector).
+    # Bumped 1.9 -> 1.10 by P3 DroppedContentValidator (2026-09-13):
+    # registered W_DROPPED_CONTENT with cap at 69 RISKY (experimental,
+    # content, PDF-only). Crown-jewel geometric cross-reference detector
+    # that catches silently dropped pages/sections by comparing PDF
+    # text-layer word count against parsed markdown word count.
+    # Bumped 1.12 -> 1.13 by Cycle 3b: W_TABLE_GEOMETRY_LOSS wired via
+    # assess_source_candidate() in the compiler; caps score at 69 when
+    # geometric table structure is lost in extracted markdown.
+    # Any subsequent policy change must bump this again.
     # See docs/calibration/SCORING_POLICY.md.
     from aksharamd.scoring import SCORING_POLICY_VERSION
-    assert SCORING_POLICY_VERSION == "1.3"
+    assert SCORING_POLICY_VERSION == "1.13"
