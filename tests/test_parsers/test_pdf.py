@@ -8,9 +8,11 @@ from aksharamd.plugins.parsers.pdf import (
     _PDFPLUMBER_CHAR_LIMIT,
     _apply_inline_fmt,
     _cells_to_markdown,
+    _clips_native_line,
     _detect_column_boundaries,
     _extract_raw_page,
     _filter_latex_line_numbers,
+    _full_width_band_separators,
     _has_interior_intersections,
     _is_bold,
     _is_italic,
@@ -22,11 +24,21 @@ from aksharamd.plugins.parsers.pdf import (
     _parse_marker_markdown,
     _try_pdfplumber_tables,
 )
+from aksharamd.plugins.parsers.pdf_lists import find_bullet_lists
 
 # ── _detect_column_boundaries ───────────────────────────────────────────────
 
 def _make_span(x: float, y: float) -> dict:
     return {"x": x, "y": y, "text": "word", "size": 10, "bold": False, "bbox": (x, y, x + 30, y + 10)}
+
+
+def test_bullet_detection_preserves_literal_monospace_lines():
+    spans = [
+        {**_make_span(72, 70), "text": "— mode: dry-run", "mono": True},
+        {**_make_span(72, 84), "text": "— output: summary", "mono": True},
+    ]
+
+    assert find_bullet_lists(spans) == []
 
 
 def test_two_column_layout_detected():
@@ -168,6 +180,51 @@ def test_lone_outlier_ignored_but_dense_boundary_preserved():
     boundaries = _detect_column_boundaries(spans, page_width)
     assert len(boundaries) == 1
     assert 0.20 < boundaries[0] < 0.45
+
+
+def test_native_columns_ignore_sparse_line_origins_between_margins():
+    # The intervening starts come from isolated headings or fragments. Treating
+    # them as equally supported margins obscures the three body columns.
+    spans = [
+        {**_make_span(x, 100 + line * 14), "bbox": (x, 100 + line * 14, x + 120, 110 + line * 14)}
+        for x in (45, 222, 399)
+        for line in range(25)
+    ]
+    spans += [_make_span(x, y) for x, y in [(141, 42), (141, 68), (343, 68), (343, 395)]]
+
+    left, right = _detect_column_boundaries(spans, 612.0, distinct_source_lines=True)
+
+    assert 0.20 < left < 0.25
+    assert 0.48 < right < 0.54
+
+
+def test_shorter_right_column_and_centered_line_do_not_create_full_width_bands():
+    page_width = 612.0
+    spans = [_make_span(72, 90 + line * 14) for line in range(14)]
+    spans += [_make_span(320, 97 + line * 14) for line in range(6)]
+    spans.append(_make_span(280, 320))
+
+    boundaries = _detect_column_boundaries(spans, page_width)
+
+    assert len(boundaries) == 1
+    assert _full_width_band_separators(spans, page_width, boundaries[0]) == (None, None)
+
+
+def test_full_width_footer_starts_after_the_longer_column():
+    page_width = 612.0
+    spans = [_make_span(72, y) for y in (90, 104, 118, 168, 182, 196, 238)]
+    spans += [_make_span(320, y) for y in (97, 111, 125)]
+    footer = _make_span(72, 252)
+    footer["bbox"] = (72, 252, 470, 262)
+    spans.append(footer)
+    boundaries = _detect_column_boundaries(spans, page_width)
+
+    assert len(boundaries) == 1
+    before, after = _full_width_band_separators(spans, page_width, boundaries[0])
+
+    assert before is None
+    assert after is not None
+    assert 206 < after < 238
 
 
 # ── _cells_to_markdown ──────────────────────────────────────────────────────
@@ -740,10 +797,13 @@ def test_pdfplumber_detects_borderless_table(tmp_path):
     assert "Department" in content
     assert "Engineering" in content
     assert "45" in content
+    assert not any(
+        "Engineering" in block.content for block in ctx.document.blocks if block.type != BlockType.TABLE
+    )
 
 
-def test_pdfplumber_bbox_converts_to_pymupdf_coords(tmp_path):
-    """Verify that pdfplumber bboxes are flipped to PyMuPDF (bottom-left) coords."""
+def test_pdfplumber_bbox_matches_pymupdf_top_origin(tmp_path):
+    """The table location must cover the drawn rows rather than their reflection."""
     import pdfplumber
 
     path = _make_borderless_pdf(tmp_path)
@@ -752,12 +812,15 @@ def test_pdfplumber_bbox_converts_to_pymupdf_coords(tmp_path):
         results = _try_pdfplumber_tables(pdf_pl, 1, 500, page_height)
 
     assert len(results) == 1
-    x0, y0, x1, y1 = results[0]["bbox"]
-    # y0 should be less than y1 in PyMuPDF coords (bottom-left origin)
-    assert y0 < y1
-    # and the bbox should be within page bounds
-    assert 0 <= y0 <= page_height
-    assert 0 <= y1 <= page_height
+    _, top, _, bottom = results[0]["bbox"]
+    assert 100 < top < 120
+    assert 200 < bottom < 230
+
+
+def test_whitespace_table_cannot_suppress_a_line_spanning_both_sides():
+    table = (150, 100, 350, 170)
+    assert _clips_native_line(table, [(80, 120, 420, 132)])
+    assert not _clips_native_line(table, [(80, 80, 420, 94)])
 
 
 def test_pdfplumber_empty_rows_filtered(tmp_path):

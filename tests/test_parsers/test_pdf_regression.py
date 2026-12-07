@@ -13,6 +13,7 @@ headings/tables preserved where applicable, readiness score drops on bad extract
 from __future__ import annotations
 
 import io
+import json
 from pathlib import Path
 
 import fitz  # PyMuPDF
@@ -436,6 +437,150 @@ def test_academic_key_text_present(pdf_dir, tmp_path):
     assert "ASHRAE" in all_text
 
 
+@pytest.mark.parametrize("artifact", ["document.md", "document.json"])
+def test_academic_mixed_width_sections_read_in_source_order(pdf_dir, tmp_path, artifact):
+    out = tmp_path / "export"
+    Compiler(output_dir=str(out)).compile(str(pdf_dir / "academic_multicol.pdf"))
+    delivered = (out / artifact).read_text(encoding="utf-8")
+    if artifact.endswith(".json"):
+        blocks = json.loads(delivered)["blocks"]
+        delivered = " ".join(block["content"] for block in blocks)
+    delivered = " ".join(delivered.split())
+
+    excerpts = [
+        "Indoor Air Quality in Multi-Zone Buildings",
+        "Smith, J.; Patel, R.; Zhang, L.",
+        "Abstract",
+        "acceptable IAQ in 83% of monitored zones during occupied hours.",
+        "1. Introduction",
+        "Indoor air quality (IAQ) has been shown",
+        "2. Methods",
+        "Measurement equipment included HOBO MX1102A CO2 loggers",
+        "3. Results",
+        "Mean CO2 concentration across all zones was 842 ppm (SD=187 ppm).",
+        "4. Conclusions",
+        "Mechanical ventilation at ASHRAE 62.1 design rates is sufficient",
+        "References",
+        "[1] ASHRAE Standard 62.1-2022.",
+        "[2] Fisk, W.J. (2017).",
+        "[3] Zhang, L. et al. (2021).",
+    ]
+    positions = [delivered.index(excerpt) for excerpt in excerpts]
+    assert positions == sorted(positions)
+
+
+@pytest.mark.parametrize("right_line_offset", [0, 5])
+def test_pdf_split_source_lines_keep_titles_and_mixed_text_in_order(tmp_path, right_line_offset):
+    source = tmp_path / "source-lines.pdf"
+    title = "Meeting Proceedings and Supporting Documents"
+    date = "March 9, 2025"
+    with fitz.open() as pdf:
+        page = pdf.new_page(width=612, height=792)
+        # Alternate ink shades to produce adjacent PDF spans without changing
+        # the source line's font, size or semantic emphasis.
+        x = 155
+        for index, word in enumerate(title.split()):
+            ink = 0.1 * (index % 2)
+            page.insert_text((x, 70), word, fontsize=19, color=(ink, ink, ink))
+            x += fitz.get_text_length(word + " ", fontsize=19)
+        page.insert_text((260, 112), date, fontsize=12)
+
+        left = (
+            "Left column opening with its own evidence.",
+            "The left column ends here.",
+        )
+        right = (
+            "Right column opening with different evidence.",
+            "Right column continuation.",
+            "The right column ends here.",
+        )
+        page.insert_text((72, 180), left[0], fontsize=10)
+        x = 72
+        for text, font in [
+            ("Left side keeps ", "helv"),
+            ("formatted evidence", "tiit"),
+            (" intact.", "helv"),
+        ]:
+            page.insert_text((x, 194), text, fontname=font, fontsize=10)
+            x += fitz.get_text_length(text, fontname=font, fontsize=10)
+        page.insert_text((72, 208), left[1], fontsize=10)
+        for y, text in zip((180, 194, 208), right):
+            page.insert_text((320, y + right_line_offset), text, fontsize=10)
+        pdf.save(source)
+
+    out = tmp_path / "export"
+    Compiler(output_dir=str(out)).compile(str(source))
+    markdown = (out / "document.md").read_text(encoding="utf-8")
+    blocks = json.loads((out / "document.json").read_text(encoding="utf-8"))["blocks"]
+    assert any(line.startswith("#") and line.endswith(title) for line in markdown.splitlines())
+    assert any(block["type"] == "heading" and block["content"] == title for block in blocks)
+    inline = "Left side keeps *formatted evidence* intact."
+    for text in [markdown, " ".join(block["content"] for block in blocks)]:
+        excerpts = [title, date, left[0], inline, left[1], *right]
+        locations = [text.index(excerpt) for excerpt in excerpts]
+        assert locations == sorted(locations)
+
+
+@pytest.mark.parametrize("include_fourth_field", [False, True], ids=["three-fields", "four-fields"])
+def test_pdf_aligned_form_values_stay_with_their_labels(tmp_path, include_fourth_field):
+    source = tmp_path / "form.pdf"
+    fields = [
+        ("Registration date", "July 24, 2025"),
+        ("Balance payable", "$1,234.50"),
+        ("Reference code", "RX-4982"),
+    ]
+    if include_fourth_field:
+        fields.append(("Available seats", "21 seats"))
+    with fitz.open() as pdf:
+        page = pdf.new_page()
+        for row, (label, value) in enumerate(fields):
+            y = 95 + 14 * row
+            page.insert_text((72, y), label, fontsize=10)
+            page.insert_text((310, y), value, fontsize=10)
+        pdf.save(source)
+
+    out = tmp_path / "export"
+    Compiler(output_dir=str(out)).compile(str(source))
+    markdown = (out / "document.md").read_text(encoding="utf-8")
+    blocks = json.loads((out / "document.json").read_text(encoding="utf-8"))["blocks"]
+    for text in [markdown, " ".join(block["content"] for block in blocks)]:
+        excerpts = [excerpt for field in fields for excerpt in field]
+        locations = [text.index(excerpt) for excerpt in excerpts]
+        assert locations == sorted(locations)
+    assert not any(block["type"] == "table" for block in blocks)
+
+
+def test_pdf_wrapped_contact_details_are_continuous_in_both_exports(tmp_path):
+    source = tmp_path / "contacts.pdf"
+    with fitz.open() as pdf:
+        page = pdf.new_page()
+        page.insert_font(fontname="ContactBody", fontbuffer=fitz.Font("helv").buffer)
+        lines = [
+            (72, 110, "Send requests to ", "ContactBody"),
+            (151, 110, "records@", "tiit"),
+            (72, 122, "unit.example; ", "tiit"),
+            (139, 122, "or call (202) 555–", "ContactBody"),
+            (72, 134, "0123. Please keep references available.", "ContactBody"),
+            (72, 146, "A separate literal user @", "ContactBody"),
+            (72, 158, "unit.example remains spaced.", "ContactBody"),
+            (72, 170, "Identifiers 648–", "ContactBody"),
+            (72, 182, "6711 represent a range.", "ContactBody"),
+        ]
+        for x, y, text, font in lines:
+            page.insert_text((x, y), text, fontname=font, fontsize=10)
+        pdf.save(source)
+
+    out = tmp_path / "export"
+    Compiler(output_dir=str(out)).compile(str(source))
+    markdown = (out / "document.md").read_text(encoding="utf-8")
+    blocks = json.loads((out / "document.json").read_text(encoding="utf-8"))["blocks"]
+    for text in [markdown, " ".join(block["content"] for block in blocks)]:
+        assert "*records@unit.example;*" in text
+        assert "(202) 555–0123." in text
+        assert "user @ unit.example" in text
+        assert "Identifiers 648– 6711 represent a range." in text
+
+
 def test_academic_headings_extracted(pdf_dir, tmp_path):
     _, ctx = _compile(pdf_dir / "academic_multicol.pdf", tmp_path)
     heading_blocks = [b for b in ctx.document.blocks if b.type == BlockType.HEADING]
@@ -497,6 +642,21 @@ def test_financial_key_text_present(pdf_dir, tmp_path):
     assert "Annual Financial Report" in all_text or "Financial" in all_text
 
 
+def test_financial_separately_captioned_tables_remain_distinct(pdf_dir, tmp_path):
+    text, ctx = _compile(pdf_dir / "financial_tables.pdf", tmp_path)
+    tables = [block for block in ctx.document.blocks if block.type == BlockType.TABLE]
+    assert [block.page for block in tables] == [2, 3, 4]
+    assert text.count("| Q4 | 6,205 | 3,890 | 2,315 | +22.4% |") == 3
+
+    for table in tables:
+        data = table.table_data
+        assert data is not None
+        assert data.row_count == 6
+        cells = {(cell.row, cell.column): cell.text for cell in data.cells}
+        assert (cells[0, 1], cells[4, 0], cells[4, 1]) == ("Revenue ($K)", "Q4", "6,205")
+        assert (cells[0, 4], cells[4, 4]) == ("YoY %", "+22.4%")
+
+
 def test_financial_page_coverage_reasonable(pdf_dir, tmp_path):
     _, ctx = _compile(pdf_dir / "financial_tables.pdf", tmp_path)
     pages_with_blocks = {b.page for b in ctx.document.blocks if b.page is not None}
@@ -509,6 +669,65 @@ def test_financial_readiness_score_reasonable(pdf_dir, tmp_path):
     _, ctx = _compile(pdf_dir / "financial_tables.pdf", tmp_path)
     score = _readiness(ctx)
     assert score >= 45, f"Financial PDF readiness score too low: {score}"
+
+
+@pytest.mark.parametrize("marker", ["\u2014", "\u2022"])
+def test_pdf_exports_distinct_bullet_items_with_wrapped_lines(tmp_path, marker):
+    source = tmp_path / "meeting.pdf"
+    with fitz.open() as pdf:
+        page = pdf.new_page()
+        # Embedded fonts preserve the marker glyphs in the resulting PDF.
+        page.insert_font(fontname="AgendaBody", fontbuffer=fitz.Font("helv").buffer)
+        lines = [
+            (72, "The invitation is open — readers may sign up now.", "helv"),
+            (72, "—An isolated aside remains prose.", "helv"),
+            (72, "This notice includes the following agenda.", "helv"),
+            (82, "Agenda topics:", "Times-Italic"),
+            (72, f"{marker}Program overview and regional", "helv"),
+            (82, "monitoring", "helv"),
+            (72, f"{marker}Science Center and observatory", "helv"),
+            (82, "updates", "helv"),
+            (72, f"{marker}Policy review", "helv"),
+            (72, f"{marker}Planning progress", "helv"),
+            (72, f"{marker}Public comments", "helv"),
+            (82, "Meeting Accessibility and", "Times-Italic"),
+            (72, "Special Accommodations:", "Times-Italic"),
+            (72, "Please send accessibility requests in advance.", "helv"),
+            (72, f"{marker}Start times", "helv"),
+            (72, f"{marker}Dial-in details", "helv"),
+            (82, "For additional details, read the meeting notice.", "helv"),
+            (72, "The remaining instructions are online.", "helv"),
+        ]
+        for line, (x, text, font) in enumerate(lines):
+            page.insert_text((x, 80 + 13 * line), text, fontname="AgendaBody" if font == "helv" else font, fontsize=10)
+        pdf.save(source)
+
+    out = tmp_path / "export"
+    Compiler(output_dir=str(out)).compile(str(source))
+    expected_items = [
+        "- Program overview and regional monitoring",
+        "- Science Center and observatory updates",
+        "- Policy review",
+        "- Planning progress",
+        "- Public comments",
+    ]
+    short_items = ["- Start times", "- Dial-in details"]
+
+    markdown = (out / "document.md").read_text(encoding="utf-8")
+    assert [line for line in markdown.splitlines() if line.startswith("- ")] == expected_items + short_items
+    assert markdown.index("Agenda topics:") < markdown.index(expected_items[0])
+    assert markdown.index(expected_items[-1]) < markdown.index("Meeting Accessibility and")
+    assert "open — readers" in markdown and "—An isolated aside remains prose." in markdown
+
+    blocks = json.loads((out / "document.json").read_text(encoding="utf-8"))["blocks"]
+    lists = [block for block in blocks if block["type"] == "list"]
+    assert [block["page"] for block in lists] == [1, 1]
+    assert [block["content"].splitlines() for block in lists] == [expected_items, short_items]
+    prefix, suffix = blocks[0], blocks[-1]
+    assert prefix["type"] == suffix["type"] == "paragraph"
+    assert "—An isolated aside remains prose." in prefix["content"]
+    assert "For additional details, read the meeting notice." in suffix["content"]
+    assert any("Special Accommodations:" in block["content"] for block in blocks if block["type"] == "paragraph")
 
 
 # ── 4. Slide export ───────────────────────────────────────────────────────────

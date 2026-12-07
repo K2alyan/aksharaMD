@@ -1,6 +1,8 @@
 """Tests for aksharamd/plugins/parsers/pdf_tables: normalization and stitching."""
 from __future__ import annotations
 
+import pytest
+
 from aksharamd.models.block import Block, BlockType, ExtractionConfidence
 from aksharamd.models.table import (
     BoundingBox,
@@ -277,6 +279,50 @@ def test_stitch_repeated_header():
     stitched = result[0].table_data
     # 1 header + 1 data from a + 1 data from b = 3 rows total
     assert stitched.row_count == 3
+
+
+@pytest.mark.parametrize(
+    ("next_caption", "should_stitch"),
+    [
+        ("Table 2: Reporting by Region", False),
+        ("Table 2 (continued)", False),
+        ("Table 1: Reporting by Product", False),
+        ("Table 1: Reporting by Product (continued)", False),
+        ("Table 1: Reporting by Region", True),
+        ("Table 1: Reporting by Region (continued)", True),
+        ("Table 1 (continued)", True),
+    ],
+)
+def test_stitch_respects_numbered_table_captions(next_caption, should_stitch):
+    header = ["Region", "Total"]
+    a = _table_block([header, ["East", "12"]], page=1)
+    b = _table_block([header, ["West", "4"]], page=2)
+    first = Block(type=BlockType.CAPTION, page=1, content="Table 1: Reporting by Region")
+    second = Block(type=BlockType.CAPTION, page=2, content=next_caption)
+    note = Block(type=BlockType.PARAGRAPH, page=2, content="All figures are in thousands.")
+
+    result = stitch_page_break_tables([first, a, second, note, b], page_heights={1: 792.0, 2: 792.0})
+    tables = [block for block in result if block.type == BlockType.TABLE]
+
+    assert [block.page for block in tables] == ([1] if should_stitch else [1, 2])
+    assert [block for block in result if block.type == BlockType.CAPTION] == [first, second]
+
+
+@pytest.mark.parametrize("first_caption", [None, "Table 1"])
+def test_stitch_explicit_continuation_when_first_title_is_unavailable(first_caption):
+    header = ["Region", "Total"]
+    a = _table_block([header, ["East", "12"]], page=1)
+    b = _table_block([header, ["West", "4"]], page=2)
+    continued = Block(
+        type=BlockType.CAPTION, page=2, content="Table 1: Reporting by Region (continued)"
+    )
+    prefix = [Block(type=BlockType.CAPTION, page=1, content=first_caption)] if first_caption else []
+
+    result = stitch_page_break_tables([*prefix, a, continued, b], page_heights={1: 792.0, 2: 792.0})
+    tables = [block for block in result if block.type == BlockType.TABLE]
+
+    assert [block.page for block in tables] == [1]
+    assert tables[0].table_data.row_count == 3
 
 
 def test_stitch_repeated_header_row_reindex():

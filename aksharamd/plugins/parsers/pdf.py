@@ -11,6 +11,7 @@ import tempfile
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from functools import partial
+from itertools import groupby
 from pathlib import Path
 from typing import NamedTuple
 
@@ -146,6 +147,8 @@ from ...models.document import Document
 from ...renderers.table_markdown import render_table_markdown as _render_table_markdown
 from ..base import ParserPlugin
 from ..registry import register_parser
+from .pdf_lists import find_bullet_lists
+from .pdf_tables.aligned_rows import extract_aligned_rows
 from .pdf_tables.normalization import cell_bbox_from_spans, cells_to_tabledata
 from .pdf_tables.stitching import stitch_page_break_tables as _stitch_page_break_tables
 
@@ -643,8 +646,8 @@ def _try_pdfplumber_tables(
     than looking for ruling lines. Catches financial statements, government forms,
     and any table laid out with tab/space alignment.
 
-    Bboxes are converted from pdfplumber's top-left origin to PyMuPDF's
-    bottom-left origin so _filter_table_spans removes the right text spans.
+    Both backends report these boxes with a top-left origin. Use the same
+    coordinates for table placement and for suppressing the source spans.
 
     rejected_out: optional list to accumulate rejected-candidate dicts.
     """
@@ -659,8 +662,9 @@ def _try_pdfplumber_tables(
             if not cells:
                 continue
             x0, top, x1, bottom = tbl.bbox
-            # pdfplumber: y measured from top-left; PyMuPDF: y measured from bottom-left
-            pymupdf_bbox = (x0, page_height - bottom, x1, page_height - top)
+            if not 0 <= top < bottom <= page_height:
+                continue
+            pymupdf_bbox = (x0, top, x1, bottom)
             td = cells_to_tabledata(
                 cells,
                 bbox=pymupdf_bbox,
@@ -719,27 +723,9 @@ def _is_caption_row(cells: list[str]) -> bool:
     return bool(_TBL_CAPTION_RE.match(non_empty[0]))
 
 
-def _try_hrule_table(
-    page: fitz.Page,
-    spans: list[dict],
-    page_num: int = 0,
-    rejected_out: list[dict] | None = None,
-) -> list[dict]:
-    """Detect booktabs-style tables that use only horizontal rules (no vertical lines).
-
-    Collects h-rules from get_drawings(), groups them by x-extent into candidate
-    tables, then uses x-position gaps in the span distribution to determine column
-    boundaries.  Handles caption rows (e.g. "Table 1-1 | A Good Week…") by
-    excluding them from the markdown so the table's first row is the column header,
-    enabling cross-page stitching when the header repeats on the next page.
-
-    Returns dicts with {"markdown": str, "bbox": tuple} in the same format as
-    _try_pdfplumber_tables.
-
-    rejected_out: optional list to accumulate rejected-candidate dicts.
-    """
-    page_width = page.rect.width
-    min_rule_w = page_width * 0.20
+def _horizontal_rule_groups(page: fitz.Page) -> list[list[tuple[float, float, float]]]:
+    """Return groups of wide horizontal rules with similar x-extents."""
+    min_rule_w = page.rect.width * 0.20
 
     h_rules: list[tuple[float, float, float]] = []  # (y_mid, x0, x1)
     for path in page.get_drawings():
@@ -756,9 +742,6 @@ def _try_hrule_table(
                 if r.width >= min_rule_w and r.height <= 3:
                     h_rules.append((r.y0 + r.height / 2, r.x0, r.x1))
 
-    if len(h_rules) < 2:
-        return []
-
     # Group rules with similar x-extent into candidate tables
     x_tol = 20.0
     groups: list[list[tuple[float, float, float]]] = []
@@ -773,11 +756,65 @@ def _try_hrule_table(
         if not placed:
             groups.append([rule])
 
+    return [group for group in groups if len(group) >= 2]
+
+
+def _aligned_rule_tables(
+    page: fitz.Page, groups: list[list[tuple[float, float, float]]], page_num: int,
+) -> list[dict]:
+    tables = []
+    for group in groups:
+        if len(group) != 3:
+            continue
+        top, middle, bottom = group
+        if any(abs(rule[1] - top[1]) > 2 or abs(rule[2] - top[2]) > 2 for rule in group[1:]):
+            continue
+        bbox = (top[1], top[0], top[2], bottom[0])
+        data = extract_aligned_rows(page, bbox, middle[0], page_num)
+        if data is not None:
+            tables.append({"table_data": data, "bbox": bbox, "source": "hrule", "exact_bounds": True})
+    return tables
+
+
+def _shares_table_region(first: tuple, second: tuple) -> bool:
+    """Return whether the boxes substantially overlap the smaller table."""
+    ax0, ay0, ax1, ay1 = first
+    bx0, by0, bx1, by1 = second
+    width = min(ax1, bx1) - max(ax0, bx0)
+    height = min(ay1, by1) - max(ay0, by0)
+    if width <= 0 or height <= 0:
+        return False
+    smaller_area = min((ax1 - ax0) * (ay1 - ay0), (bx1 - bx0) * (by1 - by0))
+    return width * height >= smaller_area / 2
+
+
+def _clips_native_line(bbox: tuple, source_lines: list[tuple]) -> bool:
+    """Detect a table edge that cuts a visible native line within a row."""
+    left, top, right, bottom = bbox
+    tolerance = 2.0  # Allow small coordinate differences between backends.
+    return any(
+        top <= (y0 + y1) / 2 <= bottom
+        and min(x1, right) - max(x0, left) > tolerance
+        and (x0 < left - tolerance or x1 > right + tolerance)
+        for x0, y0, x1, y1 in source_lines
+    )
+
+
+def _try_hrule_table(
+    page: fitz.Page,
+    spans: list[dict],
+    page_num: int = 0,
+    rejected_out: list[dict] | None = None,
+    *,
+    rule_groups: list[list[tuple[float, float, float]]] | None = None,
+) -> list[dict]:
+    """Detect text cells around horizontal rules when alignment is uncertain.
+
+    Skip an opening caption so that the first table row is the column header.
+    """
+    groups = _horizontal_rule_groups(page) if rule_groups is None else rule_groups
     results = []
     for grp in groups:
-        if len(grp) < 2:
-            continue
-        grp.sort(key=lambda r: r[0])
         ys = [r[0] for r in grp]
         tbl_x0 = min(r[1] for r in grp) - 5.0
         tbl_x1 = max(r[2] for r in grp) + 5.0
@@ -1005,10 +1042,21 @@ def _extract_raw_page(pdf: fitz.Document, page_num: int, pdf_pl=None) -> RawPage
 
     spans = []
     math_bboxes: list[tuple[float, float, float, float]] = []
-    for block in page.get_text("rawdict", flags=fitz.TEXT_PRESERVE_WHITESPACE)["blocks"]:
+    for block_number, block in enumerate(
+        page.get_text("rawdict", flags=fitz.TEXT_PRESERVE_WHITESPACE)["blocks"]
+    ):
         if block["type"] != 0:
             continue
-        for line in block.get("lines", []):
+        lines = block.get("lines", [])
+        wrap_group = None
+        if 2 <= len(lines) <= 3 and all(len(line["spans"]) == 1 for line in lines):
+            styles = {(s["font"], s["size"], s["flags"]) for line in lines for s in line["spans"]}
+            if len(styles) == 1:
+                wrap_group = (block_number, len(lines))
+        for line_number, line in enumerate(lines):
+            horizontal = tuple(line.get("dir", (1.0, 0.0))) == (1.0, 0.0)
+            source_line = (block_number, line_number) if horizontal else None
+            space_before = False
             for span in line.get("spans", []):
                 chars_list = span.get("chars", [])
                 # Exclude chars with PDF text rendering mode 3 (Tr=3: no fill, no stroke —
@@ -1020,6 +1068,9 @@ def _extract_raw_page(pdf: fitz.Document, page_num: int, pdf_pl=None) -> RawPage
                 ]
                 _joined = "".join(visible_chars)
                 text = _CID_RE.sub("", _joined).replace("�", "").strip()
+                separated = space_before or _joined[:1].isspace()
+                if _joined:
+                    space_before = _joined[-1:].isspace()
                 if text:
                     flags = span.get("flags", 0)
                     font_name = span.get("font", "")
@@ -1034,6 +1085,10 @@ def _extract_raw_page(pdf: fitz.Document, page_num: int, pdf_pl=None) -> RawPage
                         "y": span["origin"][1],
                         "x": span["origin"][0],
                         "bbox": span["bbox"],
+                        "source_line": source_line,
+                        "source_font": font_name,
+                        "source_space_before": separated,
+                        "heading_wrap_group": wrap_group,
                     })
                 elif chars_list and not any((ch.get("flags", 0) & 0xF) == 3 for ch in chars_list):
                     # Span has visible chars but text is empty after stripping. Two cases:
@@ -1108,18 +1163,41 @@ def _extract_raw_page(pdf: fitz.Document, page_num: int, pdf_pl=None) -> RawPage
 
     total_chars = sum(len(s["text"]) for s in spans)
 
-    # pdfplumber fallback: detect borderless (whitespace-aligned) tables when
-    # PyMuPDF found nothing and the page has enough text to plausibly contain one.
-    if not tables and pdf_pl is not None:
-        for tbl in _try_pdfplumber_tables(pdf_pl, page_num, total_chars, page.rect.height, rejected_out=rejected):
-            tables.append({**tbl, "source": "whitespace"})
-
-    # Horizontal-rule fallback: detect booktabs-style tables with only h-rules and
-    # no vertical lines (strategy='lines' finds nothing; pdfplumber text-strategy
-    # also fails because multi-level cell text confuses its column detector).
     if not tables:
-        for tbl in _try_hrule_table(page, spans, page_num, rejected_out=rejected):
-            tables.append({**tbl, "source": "hrule"})
+        rule_groups = _horizontal_rule_groups(page)
+        aligned = _aligned_rule_tables(page, rule_groups, page_num)
+        tables.extend(aligned)
+        whitespace = []
+        # Rotation and a nondefault crop box need a separate coordinate transform.
+        if pdf_pl is not None and page.rotation == 0 and page.cropbox == page.mediabox:
+            whitespace = _try_pdfplumber_tables(
+                pdf_pl, page_num, total_chars, page.rect.height, rejected_out=rejected,
+            )
+        if whitespace:
+            candidates, strategy = whitespace, "whitespace"
+            source_boxes = [position["bbox"] for position, _ in _layout_source_lines(spans)]
+        else:
+            candidates = _try_hrule_table(
+                page, spans, page_num, rejected_out=rejected, rule_groups=rule_groups,
+            )
+            strategy = "hrule"
+            source_boxes = []
+        for tbl in candidates:
+            bbox = tbl["bbox"]
+            if any(_shares_table_region(bbox, preferred["bbox"]) for preferred in aligned):
+                continue
+            if _clips_native_line(bbox, source_boxes):
+                data = tbl["table_data"]
+                rejected.append({
+                    "strategy": strategy,
+                    "page": page_num,
+                    "bbox": list(bbox),
+                    "row_count": data.row_count,
+                    "col_count": data.column_count,
+                    "rejection_reasons": ["clipped_native_line"],
+                })
+                continue
+            tables.append({**tbl, "source": strategy})
 
     ocr_pixmap: bytes | None = None
     if total_chars < _OCR_TEXT_THRESHOLD:
@@ -1471,23 +1549,22 @@ def _detect_removable_spans(all_pages: list[RawPage]) -> set[str]:
     return to_remove
 
 
-def _filter_table_spans(spans: list[dict], table_bboxes: list[tuple]) -> list[dict]:
+def _filter_table_spans(
+    spans: list[dict], table_bboxes: list[tuple], *, margin: float = 6.0,
+) -> list[dict]:
     """Drop spans that fall inside a detected table bounding box.
 
-    Uses center-point check with a 6pt margin so spans that bleed slightly
-    outside the detected table boundary are still suppressed, preventing the
-    same text appearing as both a table row and a prose paragraph.
+    Approximate boxes allow a margin for bleeding cells. An exact ruled box
+    needs no margin and keeps captions immediately next to it visible.
     """
     if not table_bboxes:
         return spans
-
-    _MARGIN = 6.0
 
     def in_table(span: dict) -> bool:
         sx0, sy0, sx1, sy1 = span["bbox"]
         cx, cy = (sx0 + sx1) / 2, (sy0 + sy1) / 2
         return any(
-            tx0 - _MARGIN <= cx <= tx1 + _MARGIN and ty0 - _MARGIN <= cy <= ty1 + _MARGIN
+            tx0 - margin <= cx <= tx1 + margin and ty0 - margin <= cy <= ty1 + margin
             for tx0, ty0, tx1, ty1 in table_bboxes
         )
 
@@ -1504,7 +1581,99 @@ def _filter_table_spans(spans: list[dict], table_bboxes: list[tuple]) -> list[di
 _MIN_LINES_PER_COLUMN_CLUSTER = 2
 
 
-def _detect_column_boundaries(spans: list[dict], page_width: float) -> list[float]:
+def _layout_source_lines(spans: list[dict]) -> list[tuple[dict, list[dict]]]:
+    """Share one layout position across each native horizontal source line."""
+    lines = []
+    for _, pieces in groupby(spans, key=lambda span: span.get("source_line") or id(span)):
+        line = list(pieces)
+        first = line[0]
+        if len(line) == 1:
+            lines.append((first, line))
+            continue
+        boxes = [span["bbox"] for span in line]
+        geometry = {
+            **first,
+            "x": min(span["x"] for span in line),
+            "bbox": (
+                min(box[0] for box in boxes), min(box[1] for box in boxes),
+                max(box[2] for box in boxes), max(box[3] for box in boxes),
+            ),
+        }
+        lines.append((geometry, line))
+    return lines
+
+
+_INLINE_SPAN_STYLE = ("source_font", "size", "bold", "italic", "mono", "sup", "sub", "underline", "strikethrough")
+_EMAIL_PREFIX = re.compile(r"(?<![\w.@+-])[a-z0-9_+%-]+(?:\.[a-z0-9_+%-]+)*@$", re.I | re.ASCII)
+_EMAIL_DOMAIN = re.compile(r"(?:[a-z0-9](?:[a-z0-9-]*[a-z0-9])?\.)+[a-z]{2,}", re.I | re.ASCII)
+_PHONE_PREFIX = re.compile(r"\([0-9]{3}\) [0-9]{3}[-–]$")
+_PHONE_END = re.compile(r"[0-9]{4}")
+
+
+def _is_soft_wrapped_contact(previous: dict, following: dict) -> bool:
+    """Only join split contact tokens within adjacent physical source lines."""
+    prefix = previous["text"]
+    if not prefix.endswith(("@", "-", "–")):
+        return False
+
+    source_line = previous.get("source_line")
+    if (
+        source_line is None
+        or following.get("source_line") != (source_line[0], source_line[1] + 1)
+        or previous["reading_group"] != following["reading_group"]
+        or previous.get("source_font") != following.get("source_font")
+        or previous["size"] != following["size"]
+        or previous.get("mono") or previous.get("sup") or previous.get("sub")
+    ):
+        return False
+
+    size = previous["size"]
+    if not 0.7 * size <= following["y"] - previous["y"] <= 1.6 * size:
+        return False
+
+    leading_words = following["text"].split(maxsplit=1)
+    if not leading_words:
+        return False
+    token = leading_words[0].rstrip(".,;:!?)]}")
+    return bool(
+        (_EMAIL_PREFIX.search(prefix) and _EMAIL_DOMAIN.fullmatch(token))
+        or (_PHONE_PREFIX.search(prefix) and _PHONE_END.fullmatch(token))
+    )
+
+
+def _join_uniform_source_words(
+    line: list[dict], geometry: dict, removable: set[str],
+) -> list[dict]:
+    """Give heading detection the whole line when the PDF supplies word spaces."""
+    first = line[0]
+    if (
+        len(line) < 2 or first.get("mono") or first.get("sup") or first.get("sub")
+        or any(span["text"] in removable for span in line)
+        or any(
+            not span["source_space_before"]
+            or any(span.get(key) != first.get(key) for key in _INLINE_SPAN_STYLE)
+            for span in line[1:]
+        )
+    ):
+        return line
+    return [{**geometry, "text": " ".join(span["text"] for span in line)}]
+
+
+def _infer_baseline_starts(spans: list[dict]) -> list[tuple[float, float]]:
+    """Fallback for spans with no native source-line identity."""
+    starts: list[tuple[float, float]] = []
+    for span in sorted(spans, key=lambda span: span["y"]):
+        x, y = span["x"], span["y"]
+        if not starts or y - starts[-1][1] > 3:
+            starts.append((x, y))
+        elif x < starts[-1][0]:
+            starts[-1] = (x, starts[-1][1])
+    return starts
+
+
+def _detect_column_boundaries(
+    spans: list[dict], page_width: float, *, distinct_source_lines: bool = False,
+) -> list[float]:
     """
     Return normalized column boundary X positions.
 
@@ -1513,7 +1682,8 @@ def _detect_column_boundaries(spans: list[dict], page_width: float) -> list[floa
     (one per word/run), while line starts cluster sharply at column left-margins,
     making two-column layouts like arXiv papers detectable.
 
-    Lines are grouped by y-coordinate with 3 pt tolerance to handle sub/superscripts.
+    Native line origins stay distinct even where two columns share a baseline.
+    Without them, spans are grouped by y-coordinate with 3 pt tolerance.
 
     Line-start clusters supported by fewer than
     ``_MIN_LINES_PER_COLUMN_CLUSTER`` lines are ignored — a single stray
@@ -1526,33 +1696,44 @@ def _detect_column_boundaries(spans: list[dict], page_width: float) -> list[floa
     if page_width == 0 or not spans:
         return []
 
-    # Collect the leftmost x per line (line start = column left-margin proxy)
-    sorted_spans = sorted(spans, key=lambda s: s["y"])
-    line_starts: list[float] = []
-    line_y: float | None = None
-    line_min_x: float = float("inf")
-    for s in sorted_spans:
-        y = s["y"]
-        if line_y is None or abs(y - line_y) > 3:
-            if line_y is not None and line_min_x < float("inf"):
-                line_starts.append(line_min_x / page_width)
-            line_y = y
-            line_min_x = s["x"]
-        else:
-            if s["x"] < line_min_x:
-                line_min_x = s["x"]
-    if line_y is not None and line_min_x < float("inf"):
-        line_starts.append(line_min_x / page_width)
+    starts = (
+        [(span["x"], span["y"]) for span in spans]
+        if distinct_source_lines else _infer_baseline_starts(spans)
+    )
+    margins: dict[float, list[float]] = {}
+    for x, y in starts:
+        relative_x = x / page_width
+        if 0.02 < relative_x < 0.98:
+            margins.setdefault(round(relative_x, 2), []).append(y)
+    support: float = _MIN_LINES_PER_COLUMN_CLUSTER
+    widths: dict[float, list[float]] = {}
+    staggered: Counter[float] = Counter()
+    if distinct_source_lines:
+        # On dense pages, isolated headings and line fragments must not hide
+        # the well-supported columns on either side of them.
+        support = max(support, max(map(len, margins.values()), default=0) / 10)
+        for span in spans:
+            relative_x = round(span["x"] / page_width, 2)
+            widths.setdefault(relative_x, []).append(span["bbox"][2] - span["bbox"][0])
+        staggered.update(round(x / page_width, 2) for x, _ in _infer_baseline_starts(spans))
 
-    counts: dict[float, int] = {}
-    for x in line_starts:
-        if 0.02 < x < 0.98:
-            counts[round(x, 2)] = counts.get(round(x, 2), 0) + 1
-    xs = sorted(x for x, c in counts.items() if c >= _MIN_LINES_PER_COLUMN_CLUSTER)
+    xs = sorted(x for x, rows in margins.items() if len(rows) >= support)
     boundaries = []
     for i in range(1, len(xs)):
         gap = xs[i] - xs[i - 1]
         if gap > 0.10 and 0.30 < xs[i] < 0.70:
+            if distinct_source_lines:
+                left, right = margins[xs[i - 1]], margins[xs[i]]
+                if max(left) < min(right) or max(right) < min(left):
+                    continue
+                # An aligned form often has repeated short values to the
+                # right of its labels. Keep row order when those starts have
+                # no independent baseline or body-width text.
+                if (
+                    staggered[xs[i]] < _MIN_LINES_PER_COLUMN_CLUSTER
+                    and statistics.median(widths[xs[i]]) < gap * page_width / 3
+                ):
+                    continue
             boundaries.append((xs[i - 1] + xs[i]) / 2)
     return boundaries[:2]  # cap at 3 columns
 
@@ -1565,6 +1746,65 @@ def _column_of(x: float, page_width: float, boundaries: list[float]) -> int:
         if rel < b:
             return i
     return len(boundaries)
+
+
+def _full_width_band_separators(
+    spans: list[dict], page_width: float, boundary: float,
+) -> tuple[float | None, float | None]:
+    """Find clear horizontal gaps around full-width material on a two-column page."""
+    split_x = page_width * boundary
+    right_margins = Counter(
+        round(span["x"] / page_width, 2) for span in spans if span["x"] >= split_x
+    ).most_common(1)
+    if not right_margins or right_margins[0][1] < _MIN_LINES_PER_COLUMN_CLUSTER:
+        return None, None
+
+    # The column boundary is a midpoint between line starts, not the gutter.
+    # Use the repeated right margin to distinguish genuinely spanning text.
+    right_x = right_margins[0][0] * page_width
+    margin_tolerance = page_width * 0.01
+    right = [span for span in spans if abs(span["x"] - right_x) <= margin_tolerance]
+    right_top = min(span["bbox"][1] for span in right)
+    right_bottom = max(span["bbox"][3] for span in right)
+    left_rows = {
+        span["y"] for span in spans
+        if span["x"] < split_x
+        and span["bbox"][2] < right_x - margin_tolerance
+        and right_top <= span["y"] <= right_bottom
+    }
+    if len(left_rows) < _MIN_LINES_PER_COLUMN_CLUSTER:
+        return None, None
+
+    spanning = [
+        span["bbox"] for span in spans
+        if span["x"] < split_x and span["bbox"][2] > right_x + margin_tolerance
+    ]
+    prefix_end = max((box[3] for box in spanning if box[3] < right_top), default=None)
+    suffix_start = min((box[1] for box in spanning if box[1] > right_bottom), default=None)
+    if prefix_end is None and suffix_start is None:
+        return None, None
+
+    # Short final lines and section labels may not span the gutter themselves.
+    # Place the separator in whitespace between bands, past such lines.
+    line_height = statistics.median(span["size"] for span in right)
+    gaps: list[float] = []
+    occupied_bottom = min(span["bbox"][1] for span in spans)
+    for _, top, _, bottom in sorted((span["bbox"] for span in spans), key=lambda box: box[1]):
+        if top - occupied_bottom >= line_height:
+            gaps.append((top + occupied_bottom) / 2)
+        occupied_bottom = max(occupied_bottom, bottom)
+
+    before = next(
+        (gap for gap in reversed(gaps) if prefix_end is not None and prefix_end < gap < right_top),
+        None,
+    )
+    # The left column can continue below the right, with its own paragraph
+    # gaps. Anchor the footer to the nearest gap before its spanning text.
+    after = next(
+        (gap for gap in reversed(gaps) if suffix_start is not None and right_bottom < gap < suffix_start),
+        None,
+    )
+    return before, after
 
 
 def _heading_level(size: float, bold: bool, median: float, text: str, centered: bool, has_toc: bool = False) -> int | None:
@@ -1659,6 +1899,43 @@ def _heading_level(size: float, bold: bool, median: float, text: str, centered: 
     ):
         return 4
     return None
+
+
+_TITLE_CONNECTORS = frozenset("a an and as at by for from in into of on or per the to via with".split())
+
+
+def _merge_wrapped_bold_headings(
+    spans: list[dict], median: float, removable: set[str],
+) -> list[dict]:
+    """Use a short heading's classification for its wrapped lead-in lines."""
+    merged = []
+    for key, group in groupby(spans, key=lambda span: span.get("heading_wrap_group")):
+        lines = list(group)
+        if key is not None and len(lines) == key[1]:
+            first, last = lines[0], lines[-1]
+            size = first["size"]
+            text = " ".join(line["text"] for line in lines)
+            words = text.split()
+            if (
+                all(line["bold"] and line["text"] not in removable for line in lines)
+                and len(words) <= 15
+                and all(not word[0].islower() or word in _TITLE_CONNECTORS for word in words)
+                and all(
+                    line["text"][0].isupper()
+                    and not line["text"].endswith((".", ":", ";", "!", "?"))
+                    and _heading_level(size, True, median, line["text"], False) is None
+                    for line in lines[:-1]
+                )
+                and all(abs(line["x"] - first["x"]) <= 1 for line in lines)
+                and all(0.8 * size <= b["y"] - a["y"] <= 1.5 * size for a, b in zip(lines, lines[1:]))
+                and last["bbox"][2] < min(line["bbox"][2] for line in lines[:-1])
+            ):
+                level = _heading_level(size, True, median, last["text"], False)
+                if level is not None:
+                    merged.append({**first, "text": text, "wrapped_heading_level": level})
+                    continue
+        merged.extend(lines)
+    return merged
 
 
 def _emit_auto_backend_warnings(ctx, decision) -> None:
@@ -2043,6 +2320,7 @@ def _process_raw_page(
     # not before them — "tables come first" caused incorrect ordering when prose
     # precedes the table on the same page.
     table_bboxes = []
+    exact_table_bboxes = []
     pending_tables: list[tuple[float, Block]] = []  # (y_top, block)
     for t in raw.tables:
         tbl_confidence = (
@@ -2069,30 +2347,56 @@ def _process_raw_page(
                 metadata={"table_bbox": t["bbox"]},
             )
         pending_tables.append((t["bbox"][1], block))
-        table_bboxes.append(t["bbox"])
+        if t.get("exact_bounds"):
+            exact_table_bboxes.append(t["bbox"])
+        else:
+            table_bboxes.append(t["bbox"])
 
     # Remove spans that overlap with already-extracted tables
     spans = _filter_table_spans(raw.spans, table_bboxes)
+    spans = _filter_table_spans(spans, exact_table_bboxes, margin=0)
 
-    # Detect multi-column layout and sort spans into reading order
-    boundaries = _detect_column_boundaries(spans, raw.width)
-    spans = sorted(spans, key=lambda s: (_column_of(s["x"], raw.width, boundaries), s["y"]))
+    # Detect multi-column layout and sort spans into reading order. Pages with
+    # tables retain the existing y-based table insertion path.
+    positioned_lines = _layout_source_lines(spans)
+    geometry = [position for position, _ in positioned_lines]
+    native_lines = [position for position in geometry if position.get("source_line") is not None]
+    boundaries = _detect_column_boundaries(
+        native_lines or geometry, raw.width, distinct_source_lines=bool(native_lines),
+    )
+    before, after = (None, None)
+    if len(boundaries) == 1 and not pending_tables:
+        before, after = _full_width_band_separators(geometry, raw.width, boundaries[0])
+
+    def reading_group(span: dict) -> int:
+        if before is not None and span["y"] < before:
+            return 0
+        if after is not None and span["y"] > after:
+            return 3
+        return 1 + _column_of(span["x"], raw.width, boundaries)
+
+    spans = []
+    for position, line in sorted(positioned_lines, key=lambda pair: (reading_group(pair[0]), pair[0]["y"])):
+        group = reading_group(position)
+        spans.extend({
+            **span, "reading_group": group,
+        } for span in _join_uniform_source_words(line, position, removable))
+    if not has_toc:
+        spans = _merge_wrapped_bold_headings(spans, median, removable)
 
     current_spans: list[dict] = []
 
-    def flush() -> None:
-        if not current_spans:
-            return
+    def render_spans(text_spans: list[dict]) -> str:
         # Merge consecutive spans that share the same inline formatting, then
         # apply bold/italic/strikethrough/underline markers to each run.
         result_parts: list[str] = []
         run_texts: list[str] = []
-        run_bold   = current_spans[0].get("bold", False)
-        run_italic = current_spans[0].get("italic", False)
-        run_strike = current_spans[0].get("strikethrough", False)
-        run_under  = current_spans[0].get("underline", False)
-        run_sup    = current_spans[0].get("sup", False)
-        run_sub    = current_spans[0].get("sub", False)
+        run_bold   = text_spans[0].get("bold", False)
+        run_italic = text_spans[0].get("italic", False)
+        run_strike = text_spans[0].get("strikethrough", False)
+        run_under  = text_spans[0].get("underline", False)
+        run_sup    = text_spans[0].get("sup", False)
+        run_sub    = text_spans[0].get("sub", False)
 
         def _flush_run() -> None:
             if run_texts:
@@ -2104,7 +2408,8 @@ def _process_raw_page(
                     )
                 )
 
-        for sp in current_spans:
+        previous_span = None
+        for sp in text_spans:
             b   = sp.get("bold", False)
             i   = sp.get("italic", False)
             s   = sp.get("strikethrough", False)
@@ -2112,17 +2417,26 @@ def _process_raw_page(
             sup = sp.get("sup", False)
             sub = sp.get("sub", False)
             if (b, i, s, u, sup, sub) == (run_bold, run_italic, run_strike, run_under, run_sup, run_sub):
-                run_texts.append(sp["text"])
+                if previous_span is not None and _is_soft_wrapped_contact(previous_span, sp):
+                    run_texts[-1] += sp["text"]
+                else:
+                    run_texts.append(sp["text"])
             else:
                 _flush_run()
                 run_texts[:] = [sp["text"]]
                 run_bold, run_italic, run_strike, run_under, run_sup, run_sub = b, i, s, u, sup, sub
+            previous_span = sp
         _flush_run()
 
-        text = " ".join(result_parts).strip()
+        return " ".join(result_parts).strip()
+
+    def append_paragraph(paragraph: list[dict]) -> None:
+        if not paragraph:
+            return
+        text = render_spans(paragraph)
         if text:
-            all_mono = all(sp.get("mono", False) for sp in current_spans)
-            first = current_spans[0]
+            all_mono = all(sp.get("mono", False) for sp in paragraph)
+            first = paragraph[0]
             blocks.append(Block(
                 type=BlockType.CODE_BLOCK if all_mono else BlockType.PARAGRAPH,
                 content=text,
@@ -2130,11 +2444,35 @@ def _process_raw_page(
                 index=0,
                 metadata={"x0": first["x"], "y0": first["y"]},
             ))
+
+    def flush() -> None:
+        start = 0
+        for bullets in find_bullet_lists(current_spans):
+            append_paragraph(current_spans[start:bullets.start])
+            first = current_spans[bullets.start]
+            blocks.append(Block(
+                type=BlockType.LIST,
+                content="\n".join(f"- {render_spans(item)}" for item in bullets.items),
+                page=raw.page_num,
+                index=0,
+                confidence=ExtractionConfidence.INFERRED,
+                metadata={"x0": first["x"], "y0": first["y"]},
+            ))
+            start = bullets.stop
+        append_paragraph(current_spans[start:])
         current_spans.clear()
 
     prev_text_span: dict | None = None  # last span appended to current_spans
+    previous_group: int | None = None
 
     for span in spans:
+        if boundaries:
+            group = span["reading_group"]
+            if group != previous_group:
+                flush()
+                prev_text_span = None
+                previous_group = group
+
         # Insert tables whose top y falls before this span's y (preserves reading order
         # on pages where prose precedes the table, e.g. a table at the bottom of a page).
         if pending_tables:
@@ -2154,9 +2492,7 @@ def _process_raw_page(
         # separates distinct paragraphs that share no heading or caption to act as
         # a natural separator — common in 2-column academic papers.
         if prev_text_span is not None and current_spans:
-            curr_col = _column_of(span["x"], raw.width, boundaries)
-            prev_col = _column_of(prev_text_span["x"], raw.width, boundaries)
-            if curr_col == prev_col:
+            if span["reading_group"] == prev_text_span["reading_group"]:
                 gap = span["y"] - prev_text_span["y"]
                 if gap > prev_text_span["size"] * 1.8:
                     flush()
@@ -2193,7 +2529,9 @@ def _process_raw_page(
             prev_text_span = None
             continue
 
-        level = _heading_level(span["size"], span["bold"], median, text, centered, has_toc=has_toc)
+        level = span.get("wrapped_heading_level")
+        if level is None:
+            level = _heading_level(span["size"], span["bold"], median, text, centered, has_toc=has_toc)
         if level is not None:
             flush()
             blocks.append(Block(

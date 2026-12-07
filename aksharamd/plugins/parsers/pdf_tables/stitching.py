@@ -1,9 +1,60 @@
 """Page-break table stitching for PDF structured and legacy table blocks."""
 from __future__ import annotations
 
+import re
+
 from ....models.block import Block, BlockType
 from ....models.stitching_profile import PageRowRange, StitchingProfile
 from ....models.table import ExtractionMethod, TableCell, TableData
+
+_NUMBERED_TABLE_CAPTION = re.compile(r"^(?:table|tab\.)\s+(\d+(?:[.-]\d+)*[a-z]?)\b")
+_CONTINUATION_SUFFIX = re.compile(r"(?:\(\s*continued\s*\)|\bcontinued)\s*[.:]?$")
+
+
+def _parse_numbered_caption(caption: str) -> tuple[str, str] | None:
+    normalized = " ".join(caption.casefold().split())
+    match = _NUMBERED_TABLE_CAPTION.match(normalized)
+    if match is None:
+        return None
+    return match[1], normalized[match.end():].lstrip(" :.-")
+
+
+def _numbered_caption(blocks: list[Block], index: int) -> tuple[str, str] | None:
+    table = blocks[index]
+    if table.table_data is not None and table.table_data.caption:
+        caption = _parse_numbered_caption(table.table_data.caption)
+        if caption is not None:
+            return caption
+
+    # PDF reading order can retain body or note blocks between a caption and
+    # the structured table, so search back to the previous table or page.
+    for previous_index in range(index - 1, -1, -1):
+        previous = blocks[previous_index]
+        if previous.page != table.page or previous.type == BlockType.TABLE:
+            break
+        if previous.type == BlockType.CAPTION:
+            caption = _parse_numbered_caption(previous.content)
+            if caption is not None:
+                return caption
+    return None
+
+
+def _starts_distinct_table(blocks: list[Block], current: int, candidate: int) -> bool:
+    next_caption = _numbered_caption(blocks, candidate)
+    if next_caption is None:
+        return False
+    continuation = _CONTINUATION_SUFFIX.search(next_caption[1])
+    current_caption = _numbered_caption(blocks, current)
+    if current_caption is None:
+        return continuation is None
+    if current_caption[0] != next_caption[0]:
+        return True
+
+    current_title = _CONTINUATION_SUFFIX.sub("", current_caption[1]).rstrip(" :.-")
+    next_title = _CONTINUATION_SUFFIX.sub("", next_caption[1]).rstrip(" :.-")
+    if continuation is not None and (not current_title or not next_title):
+        return False
+    return next_title != current_title
 
 # ── Markdown-string helpers (used for legacy blocks without table_data) ────────
 
@@ -135,7 +186,8 @@ def stitch_page_break_tables(
     stitching. Legacy blocks (block.table_data is None, e.g. from Marker) fall back
     to Markdown string stitching.
 
-    Two detection cases (both require table a on page N, table b on page N+1):
+    Two detection cases (both require adjacent pages and no distinct numbered
+    table caption on the next page):
 
     Case 1 — repeated header: table b's first row is identical to table a's first row.
     Case 2 — spatial adjacency: table a ends within edge_tolerance pts of page N bottom
@@ -166,6 +218,9 @@ def stitch_page_break_tables(
                 if b.type != BlockType.TABLE:
                     continue
                 if b.page != a.page + 1:
+                    break
+
+                if _starts_distinct_table(blocks, i, j):
                     break
 
                 # Dispatch: structured vs legacy

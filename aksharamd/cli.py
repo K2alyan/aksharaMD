@@ -421,12 +421,10 @@ class _AksharaMDGroup(click.Group):
 @click.group(cls=_AksharaMDGroup)
 @click.version_option()
 def main():
-    """AksharaMD — per-document extraction-readiness scorer for LLM ingestion.
+    """Convert documents to readable Markdown and structured JSON.
 
-    Bring your own parser (MarkItDown, Docling, marker, MinerU, LlamaParse,
-    ...); AksharaMD grades the output. A bundled reference parser is included
-    for convenience via the ``compile`` command; use ``assess`` to grade
-    output produced by any other parser.
+    Use ``compile`` to convert a source locally. Use ``validate`` to inspect
+    extraction diagnostics or ``assess`` to check saved parser output.
     """
 
 

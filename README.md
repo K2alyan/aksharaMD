@@ -15,13 +15,53 @@
 
 # AksharaMD
 
-**AksharaMD — a local document compiler with explicit conversion diagnostics and regression evidence.**
+**AksharaMD converts documents into readable Markdown and structured JSON.**
 
-AksharaMD compiles supported documents and checks saved parser outputs using named, bounded checks. Reports describe what was measured and what remains unknown. The legacy **AI Readiness Score** summarizes format baselines and modeled penalties; it does not measure whether a document's meaning survived conversion.
+Start with a PDF containing prose and tables. Read the Markdown, retrieve values from the structured output, and compare the result with the source. Built-in diagnostics flag specific extraction issues. The [conversion fidelity demo](#try-the-conversion-fidelity-demo) shows how to verify the actual outputs against source-authored expectations.
 
 > **Evidence status:** Readiness is an uncalibrated heuristic, not a probability of correctness or approval to ingest. HIGH does not establish structural completeness or remove the need for workload-specific validation. Historical token and QA comparisons below describe the bundled reference parser and do not establish full-document answer preservation, billed savings, or measured GPU throughput. See [evaluation and claims policy](docs/evaluation-claims.md).
 
 Runs locally. Processing local files with the base install makes no network calls. Network access occurs only when explicitly using a remote source such as an HTTP/HTTPS URL or S3, or when an optional ML backend downloads model weights on first use. Once required weights are cached, those backends can run offline. Documents are never sent to an AksharaMD-operated service.
+
+## Convert a document
+
+```bash
+python -m pip install aksharamd
+aksharamd compile report.pdf
+```
+
+Open `output/report/document.md` to read the conversion or `output/report/document.json` to inspect its blocks and structured tables. Use `validation.json` to review extraction findings.
+
+### Try the conversion fidelity demo
+
+From a source checkout, run the offline demo in a fresh output directory:
+
+```bash
+python -m pip install -e .
+python -m benchmarks.conversion_fidelity --output-dir output/conversion-fidelity-demo
+```
+
+Open the generated PDF, plain-text baseline, converted artifacts, and `report.json`. The report checks source-authored headings, text order, table boundaries, and values in context for the included synthetic PDF. Failed checks produce a nonzero exit status. The [lookup study] explains how to test whether the converted output helps readers find answers on fresh documents.
+
+You can also replay source-anchored reading-order checks on the public [LaTeX multi-column sample]. Save the linked PDF locally as `multicolumn.pdf` and run:
+
+```bash
+python -m benchmarks.conversion_fidelity --case latex-multicolumn --source multicolumn.pdf --output-dir output/conversion-fidelity-multicolumn
+python -m benchmarks.conversion_fidelity --case latex-table --source multicolumn.pdf --output-dir output/conversion-fidelity-table
+```
+
+Both runs require the exact source revision used to author the checks. The first checks recorded text, reading order, and heading anchors on pages 1 and 2. The second checks the caption, headers, positions, units, and values of the [five-column table on page 3].
+
+The [USGS meeting notice case] checks headings, agenda items, reading order, meeting dates, the deadline, and contact details in context. Save the official PDF linked there as `2025-12869.pdf` and run:
+
+```bash
+python -m benchmarks.conversion_fidelity --case usgs-fr-2025-12869 --source 2025-12869.pdf --output-dir output/conversion-fidelity-usgs
+```
+
+[lookup study]: docs/conversion-fidelity/lookup-study.md
+[LaTeX multi-column sample]: https://raw.githubusercontent.com/py-pdf/sample-files/f661fe2192f07716d454a6804657e01405fc55e5/026-latex-multicolumn/multicolumn.pdf
+[five-column table on page 3]: docs/conversion-fidelity/latex-table-case.md
+[USGS meeting notice case]: docs/conversion-fidelity/real-document-case.md
 
 ---
 
