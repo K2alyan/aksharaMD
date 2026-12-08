@@ -1,0 +1,70 @@
+# Local AksharaMD software factory — initial policy
+[factory]
+repository = "K2alyan/aksharaMD"
+base_branch = "develop"
+shell = "powershell"
+max_parallel_tasks = 2
+max_review_fix_cycles = 2
+task_timeout_minutes = 90
+poll_seconds = 60
+create_draft_prs = true
+auto_merge = false
+auto_publish = false
+# AksharaMD is a solo-maintainer project. Zero GitHub approving reviews are
+# required; human-controlled merging, independent AI review, and deterministic
+# verification enforce the review gate instead. Change to "team" if independent
+# human contributors are added.
+governance_mode = "solo_maintainer"
+
+[agents]
+builder = "codex"
+reviewer = "claude"
+
+[workflow]
+# The initial pilot is deliberately issue-driven. The orchestrator must read
+# the full issue body and comments before assigning work.
+source_of_truth = "github_issues"
+require_issue_acceptance_criteria = true
+require_independent_review = true
+require_clean_worktree = true
+require_local_checks_before_pr = true
+require_ci_success_before_merge = true
+
+[priorities]
+# All three streams are enabled. The planner should rank by user impact,
+# severity, dependencies, risk, and estimated effort.
+backlog_and_technical_debt = true
+new_features = true
+parsing_accuracy_and_reliability = true
+
+[safety]
+protected_branches = ["main", "develop"]
+forbidden_git_operations = ["push --force", "reset --hard", "branch -D", "clean -xfd"]
+human_approval_required_for = [
+  "merge",
+  "release",
+  "deployment",
+  "repository_settings",
+  "secrets_or_credentials",
+  "breaking_api_changes",
+  "security_policy_exceptions",
+  "ambiguous_product_decisions"
+]
+
+[[tickets]]
+number = 219
+pilot = true
+stream = "evaluation"
+impact = 4
+severity = 4
+risk = 2
+effort = 2
+snapshot = "598c7172440816e850f6a129cedd2daa6c7614a26991027a2f7c1af48c52b32b"
+hold = "Issue asks for literal fractional constants. The current scripts and Study Freeze Manifest V1 section 1 use integer thresholds 85/70/50. Update the issue acceptance criteria to use the frozen scale before a live run."
+paths = ["tests/test_aggregate_olmocr.py", "tests/test_olmocr_hygiene.py"]
+tests = ["tests/test_aggregate_olmocr.py", "tests/test_olmocr_hygiene.py"]
+criteria = [
+  "After the issue acceptance criteria are corrected, test the scorer and aggregator thresholds against docs/evaluation/STUDY_FREEZE_MANIFEST_V1.md section 1 using the frozen 0–100 scale.",
+  "Cover an undefined Spearman correlation for a constant predictor, Pearson-on-ranks with ties, and a small known example with ties checked against an independent reference.",
+  "Preserve the existing evaluation methodology and report the targeted and repository fast checks."
+]

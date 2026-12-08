@@ -1,0 +1,27 @@
+schema = 1
+
+[required]
+codex = "0.174.0"
+claude = "2.1.117"
+python-minimum = "3.12"
+
+[optional]
+graphify = "0.9.14"
+rtk = ""
+
+[install]
+policy = "proposal-only"
+graphify = "Use the existing installation. Import locally generated graph metadata without enabling hooks."
+rtk = "Defer until an exact package, digest, license, and output-parity evaluation are approved."
+python-tools = "Use uv.lock in an isolated environment. Review the lock and artifact hashes before provisioning."
+
+[routing]
+codex-approved = ["gpt-6.2-sol"]
+codex-model = "gpt-6.2-sol"
+codex-effort = "low"
+claude-approved = ["claude-sonnet-4-6"]
+claude-model = "claude-sonnet-4-6"
+claude-effort = "medium"
+cooldown-seconds = 900
+source-context-bytes = 12000
+task-input-bytes = 48000
