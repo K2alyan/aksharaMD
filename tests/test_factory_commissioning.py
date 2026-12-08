@@ -9,6 +9,7 @@ from unittest.mock import Mock, patch
 
 import pytest
 
+from factory import __main__ as factory_cli
 from factory.adapters import GitHub, Repository, git_push_env
 from factory.app_credential import APP_PERMISSIONS, INSTALLATION_TOKEN_RE, AppCredential, _is_under
 from factory.claude import review_result
@@ -17,6 +18,44 @@ from factory.policy import REPOSITORY, AppConfig, Blocked, Ticket
 from factory.resources import model_receipt, toolchain, validate_model_policy
 from factory.state import Ledger
 from tests.test_factory import APPROVED, claude_result
+
+
+@pytest.mark.parametrize("distribution,module", [
+    ("marker-pdf", "marker"), ("indra-ocr", "indra_ocr"), ("surya-ocr", "surya"),
+])
+@pytest.mark.parametrize("detected_by", ["metadata", "import"])
+def test_core_runtime_refuses_optional_vision(monkeypatch, distribution, module, detected_by):
+    def version(name):
+        if detected_by == "metadata" and name == distribution:
+            return "1.0"
+        raise factory_cli.importlib.metadata.PackageNotFoundError(name)
+
+    monkeypatch.setattr(factory_cli.importlib.metadata, "version", version)
+    monkeypatch.setattr(factory_cli.importlib.util, "find_spec",
+                        lambda name: object() if detected_by == "import" and name == module else None)
+    with pytest.raises(Blocked, match=f"Optional vision package {distribution}"):
+        factory_cli.require_core_runtime()
+
+
+def test_core_check_succeeds_without_optional_vision(monkeypatch, capsys):
+    def missing(name):
+        raise factory_cli.importlib.metadata.PackageNotFoundError(name)
+
+    monkeypatch.setattr(factory_cli.importlib.metadata, "version", missing)
+    monkeypatch.setattr(factory_cli.importlib.util, "find_spec", lambda name: None)
+    monkeypatch.setattr(factory_cli.sys, "argv", ["factory", "core-check"])
+    assert factory_cli.main() == 0
+    assert '"optional_vision": "unavailable"' in capsys.readouterr().out
+
+
+def test_factory_start_checks_core_runtime_before_recovery_or_github(monkeypatch):
+    github, ledger = Mock(), Mock()
+    monkeypatch.setattr(factory_cli, "require_core_runtime", Mock(side_effect=Blocked("optional vision")))
+
+    with pytest.raises(Blocked, match="optional vision"):
+        factory_cli.execute(Mock(), ledger, github, Mock(), None)
+
+    assert not github.mock_calls and not ledger.mock_calls
 
 # ---------------------------------------------------------------------------
 # Model policy

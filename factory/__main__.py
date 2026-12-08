@@ -1,6 +1,8 @@
 """Command line for the local, foreground AksharaMD factory."""
 
 import argparse
+import importlib.metadata
+import importlib.util
 import json
 import os
 import re
@@ -57,8 +59,20 @@ def model_check(codex: str, claude: str) -> dict:
     return {"builder": builder["model"], "reviewer": reviewer["model"]}
 
 
+def require_core_runtime() -> None:
+    for distribution, module in (("marker-pdf", "marker"), ("indra-ocr", "indra_ocr"), ("surya-ocr", "surya")):
+        message = f"Optional vision package {distribution} is outside the core factory runtime"
+        try:
+            importlib.metadata.version(distribution)
+        except importlib.metadata.PackageNotFoundError:
+            require(module not in sys.modules and importlib.util.find_spec(module) is None, message)
+        else:
+            raise Blocked(message)
+
+
 def doctor() -> tuple[str, str, ExecutionBoundary]:
     require(os.name == "nt" and sys.version_info >= (3, 12), "Native Windows and Python 3.12+ are required")
+    require_core_runtime()
     codex = native_cli("codex")
     claude = native_cli("claude")
     required = toolchain()["required"]
@@ -136,6 +150,7 @@ def execute(
     credential: AppCredential | None,
     specific: int | None,
 ) -> int:
+    require_core_runtime()
     require(credential is not None, "A configured GitHub App is required before execution")
     if specific is not None:
         preview = plan(config, github, ledger, specific)[0]
@@ -200,6 +215,7 @@ def main() -> int:
 
     parser = argparse.ArgumentParser(prog="python -m factory", description=__doc__)
     sub = parser.add_subparsers(dest="command", required=True)
+    sub.add_parser("core-check", help="Verify the factory runtime excludes optional vision packages.")
     sub.add_parser("doctor", help="Check the Windows host, agent CLIs, and MXC isolation.")
     sub.add_parser("models", help="Run synthetic model entitlement canaries through the existing CLI subscriptions.")
     sub.add_parser("publisher-check", help="Verify configured App identity and protected-ref policy without writes.")
@@ -229,6 +245,10 @@ def main() -> int:
     )
     args = parser.parse_args()
     try:
+        if args.command == "core-check":
+            require_core_runtime()
+            print_json({"optional_vision": "unavailable", "python": sys.version.split()[0]})
+            return 0
         if args.command == "tests":
             return test_baseline.run_cli(args, ROOT)
         if args.command == "models":

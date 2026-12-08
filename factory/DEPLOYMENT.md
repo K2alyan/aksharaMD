@@ -35,12 +35,12 @@ Linux/macOS execution isolation are proposed or partially implemented.
 
 ## Commands after explicit approval
 
-Run from the trusted bootstrap in PowerShell 7 with the approved CPython
-3.12.2 executable and a reviewed prefilled uv cache. Obtain missing
+Run from the trusted bootstrap in PowerShell 7 with the approved patched
+CPython 3.12 executable and a reviewed prefilled uv cache. Obtain missing
 artifacts under separate provisioning approval.
 
 ~~~powershell
-$python = (Get-Command python.exe -CommandType Application).Source
+$python = Read-Host 'Path to the approved patched CPython 3.12 executable'
 & $python --version
 $env:UV_PROJECT_ENVIRONMENT = Join-Path $env:LOCALAPPDATA 'AksharaMD/factory-deployment-venv'
 $cache = Read-Host 'Path to approved uv cache'
@@ -48,6 +48,7 @@ uv sync --locked --offline --python $python --dry-run --extra dev --extra index 
 uv sync --locked --offline --python $python --extra dev --extra index --extra ocr --cache-dir $cache
 $factoryPython = Join-Path $env:UV_PROJECT_ENVIRONMENT 'Scripts/python.exe'
 uv pip check --python $factoryPython
+& $factoryPython -m factory core-check
 & $factoryPython -m factory doctor
 & $factoryPython -m factory models
 ~~~
@@ -55,3 +56,34 @@ uv pip check --python $factoryPython
 Run the complete inventory and untraced performance gate with that
 interpreter before requesting deployment sign-off. Keep the original
 environment until the replacement is approved.
+
+## Initial core factory deployment
+
+Use a dedicated, approved patched Windows Python 3.12 environment with
+only the locked `dev`, `index`, and `ocr` extras. Python 3.11 remains
+supported by AksharaMD and its compatibility checks. Use a maintained 3.11
+patch release for those checks so the lock selects the patched Soup Sieve
+branch. The factory controller still requires Windows and Python 3.12+.
+
+Run `python -m factory core-check` in the exact controller environment.
+The check and factory startup refuse any installed or importable Marker,
+Indra, or Surya package. Keep their environments and model directories
+outside the trusted runtime and worker-accessible roots. Direct imports
+of the deferred adapters into the approved core environment must fail.
+The existing non-vision extraction routes remain available.
+
+The index exception is a separate security decision. The proposed scope
+is application-owned embedded ChromaDB indexes with fixed local tenant
+and database, no standalone ChromaDB server, and no untrusted database
+imports. The decision packet names the affected advisories, expiry and
+evidence. Shipment requires the maintainer's explicit risk disposition.
+
+### Deferred product workstream — optional Marker vision
+
+Preserve the optional product extras and source, the public asset
+manifest, and the synthetic MXC cache-isolation evidence. Reopen this
+workstream only for a separately approved vision profile. It includes
+model license decisions, trusted provisioning of immutable assets,
+isolation of the real Marker worker and selected inference backend, and
+real offline extraction goldens. None of these tasks is a prerequisite
+for the scoped core factory deployment.
