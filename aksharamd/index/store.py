@@ -55,7 +55,7 @@ class VectorStore:
         # local components, and leave unrelated local storage tuning alone.
         fields = getattr(Settings, "model_fields", None)
         if fields is None:
-            fields = Settings.__fields__
+            fields = getattr(Settings, "__fields__", {})
         local_components = {
             name: field.default
             for name, field in fields.items()
@@ -67,8 +67,7 @@ class VectorStore:
         }:
             raise RuntimeError("ChromaDB has no supported embedded index backend")
         settings = Settings(
-            _env_file=None,
-            **local_components,
+            **{**local_components, "_env_file": None},
             chroma_server_host=None,
             chroma_client_auth_provider=None,
             chroma_client_auth_credentials=None,
