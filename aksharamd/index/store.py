@@ -39,14 +39,49 @@ class VectorStore:
     ) -> None:
         try:
             import chromadb  # type: ignore[import-untyped]
+            from chromadb.config import (  # type: ignore[import-untyped]
+                DEFAULT_DATABASE,
+                DEFAULT_TENANT,
+                Settings,
+            )
         except ImportError as exc:
             raise ImportError(
                 'chromadb is required for local indexing. '
                 'Install with: pip install "aksharamd[index]"'
             ) from exc
 
+        # The persistent client still honors Settings overrides, including its
+        # API and component classes. Keep the installed library's built-in
+        # local components, and leave unrelated local storage tuning alone.
+        fields = getattr(Settings, "model_fields", None)
+        if fields is None:
+            fields = Settings.__fields__
+        local_components = {
+            name: field.default
+            for name, field in fields.items()
+            if name.startswith("chroma_") and name.endswith("_impl")
+        }
+        if local_components.get("chroma_api_impl") not in {
+            "chromadb.api.rust.RustBindingsAPI",
+            "chromadb.api.segment.SegmentAPI",
+        }:
+            raise RuntimeError("ChromaDB has no supported embedded index backend")
+        settings = Settings(
+            _env_file=None,
+            **local_components,
+            chroma_server_host=None,
+            chroma_client_auth_provider=None,
+            chroma_client_auth_credentials=None,
+            chroma_overwrite_singleton_tenant_database_access_from_auth=False,
+            anonymized_telemetry=False,
+            chroma_otel_granularity=None,
+            chroma_otel_collection_endpoint=None,
+            chroma_otel_collection_headers={},
+        )
         chromadb_path.mkdir(parents=True, exist_ok=True)
-        self._client = chromadb.PersistentClient(path=str(chromadb_path))
+        self._client = chromadb.PersistentClient(
+            path=str(chromadb_path), settings=settings, tenant=DEFAULT_TENANT, database=DEFAULT_DATABASE
+        )
         self._embedding_model = embedding_model
         self._vector_dimension = vector_dimension
         self._distance_metric = distance_metric
@@ -66,6 +101,7 @@ class VectorStore:
             existing = self._client.get_or_create_collection(
                 name=_COLLECTION_NAME,
                 metadata=new_meta,
+                embedding_function=None,
             )
             stored = existing.metadata or {}
 
@@ -98,6 +134,7 @@ class VectorStore:
             self._collection = self._client.get_or_create_collection(
                 name=_COLLECTION_NAME,
                 metadata={"hnsw:space": hnsw_space},
+                embedding_function=None,
             )
 
     def add_chunks(
@@ -220,4 +257,5 @@ class VectorStore:
         self._collection = self._client.get_or_create_collection(
             name=_COLLECTION_NAME,
             metadata=new_meta,
+            embedding_function=None,
         )
