@@ -25,7 +25,7 @@ from .codex import CodexBuilder
 from .planner import plan
 from .platforms import ExecutionBoundary, host_boundary
 from .policy import Blocked, Config, load_config, require
-from .process import invoke, native_cli
+from .process import invoke, limit_subprocesses, native_cli
 from .recovery import poll_publications, release_unpublished
 from .reporting import redact_text, report
 from .resources import toolchain
@@ -39,6 +39,7 @@ from .workflow import Agents, Workflow
 ROOT = Path(__file__).resolve().parents[1]
 CHROMA_EXCEPTION_EXPIRY = datetime.fromisoformat("2027-01-07T21:42:22+00:00").timestamp()
 CHROMA_EXCEPTION_LOCK = "b58103e2afc3a1b4d851ce32d18a99ce2591600a7954322fc822a04b0ca2ede5"
+CHROMA_EXCEPTION_DISTRIBUTIONS = "134c43cc7540c652c294c368abae148614123a846c3942288471b7d6c91806dc"
 
 
 def state_directory() -> Path:
@@ -90,6 +91,15 @@ def require_chroma_exception() -> None:
         raise Blocked(message) from exc
     lock = (ROOT / "uv.lock").read_bytes().replace(b"\r\n", b"\n")
     require(chroma == "1.5.9" and hashlib.sha256(lock).hexdigest() == CHROMA_EXCEPTION_LOCK, message)
+    installed = sorted(
+        (re.sub(r"[-_.]+", "-", item.metadata["Name"]).casefold(), item.version)
+        for item in importlib.metadata.distributions()
+    )
+    manifest = json.dumps(installed, separators=(",", ":"), ensure_ascii=True).encode("ascii")
+    require(
+        hashlib.sha256(manifest).hexdigest() == CHROMA_EXCEPTION_DISTRIBUTIONS,
+        "Installed distributions differ from the approved locked core deployment",
+    )
 
 
 def doctor() -> tuple[str, str, ExecutionBoundary]:
@@ -182,7 +192,7 @@ def execute(
     github.require_protected_branches(config.governance_mode)
     require_operational_baseline(ROOT)
     cancelled = ShutdownEvent(deadline=CHROMA_EXCEPTION_EXPIRY)
-    with ledger.coordinator(), console_shutdown(cancelled):
+    with ledger.coordinator(), console_shutdown(cancelled), limit_subprocesses(CHROMA_EXCEPTION_EXPIRY):
         require_chroma_exception()
         ledger.stop_file.unlink(missing_ok=True)
         ledger.recover()

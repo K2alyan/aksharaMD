@@ -11,12 +11,32 @@ import subprocess
 import sys
 import threading
 import time
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
+from contextvars import ContextVar
 from ctypes import wintypes
 from pathlib import Path
 from tempfile import TemporaryDirectory, TemporaryFile
 
 from .policy import Blocked, require
+
+WORKLOAD_DEADLINE: ContextVar[float | None] = ContextVar("factory_workload_deadline", default=None)
+
+
+@contextmanager
+def limit_subprocesses(deadline: float | None):
+    current = WORKLOAD_DEADLINE.get()
+    if current is not None and (deadline is None or current < deadline):
+        deadline = current
+    token = WORKLOAD_DEADLINE.set(deadline)
+    try:
+        yield
+    finally:
+        WORKLOAD_DEADLINE.reset(token)
+
+
+def require_process_window() -> None:
+    deadline = WORKLOAD_DEADLINE.get()
+    require(deadline is None or time.time() < deadline, "The core ChromaDB exception has expired")
 
 SYSTEM_ENV = {
     "PATH",
@@ -114,6 +134,7 @@ class Job:
         assign.argtypes = [wintypes.HANDLE, wintypes.HANDLE]
         process = wintypes.HANDLE(int(getattr(child, "_handle")))
         require(bool(assign(self.handle, process)), "Unable to supervise the Windows subprocess")
+        require_process_window()
         resume = ctypes.WinDLL("ntdll").NtResumeProcess
         resume.argtypes = [wintypes.HANDLE]
         require(resume(process) == 0, "Unable to resume the supervised subprocess")
@@ -139,6 +160,7 @@ def invoke(
     file_input: bool = False,
     extra_env: dict[str, str] | None = None,
 ) -> subprocess.CompletedProcess:
+    require_process_window()
     try:
         # On Windows this can create a visible file. Keep it outside the
         # shared, intentionally empty agent launch directory.
@@ -250,8 +272,10 @@ def bounded_output(child: subprocess.Popen, job: Job, data: bytes, timeout: int,
         thread.start()
     try:
         while child.poll() is None and not overflow.wait(0.05):
+            require_process_window()
             if time.monotonic() >= deadline:
                 raise subprocess.TimeoutExpired(child.args, timeout)
+        require_process_window()
         require(not overflow.is_set(), f"{stage} output exceeded the limit")
         # If a descendant retained a pipe after the foreground executable exited,
         # close the job before waiting for the stream to drain.

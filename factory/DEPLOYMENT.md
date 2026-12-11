@@ -79,9 +79,11 @@ and CVE-2026-45833 through 2027-01-07 at 21:42:22 UTC. The permanent
 approval record identifies the locked runtime, package and evidence.
 
 Task execution checks the Windows AMD64 CPython 3.12.16 virtual
-environment, ChromaDB 1.5.9, and the approved lock digest. Keep the
-controller clock synchronized. The cutoff rejects new execution and
-limits worker timeouts. Supervisory stop and recovery use existing safe
+environment, ChromaDB 1.5.9, the approved lock digest, and the complete
+approved installed package name and version inventory. Keep the
+controller clock synchronized. The cutoff rejects new execution,
+limits worker timeouts, and closes supervised Windows process trees
+when the UTC deadline is detected. Stop and recovery use existing safe
 boundaries. Automatic extension is prohibited.
 
 The controller and its isolated workers are the approved execution paths.

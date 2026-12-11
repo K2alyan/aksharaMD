@@ -58,7 +58,7 @@ def test_factory_start_checks_core_runtime_before_recovery_or_github(monkeypatch
     assert not github.mock_calls and not ledger.mock_calls
 
 
-@pytest.mark.parametrize("drift", [None, "expiry", "version", "platform", "package", "lock"])
+@pytest.mark.parametrize("drift", [None, "expiry", "version", "platform", "package", "lock", "extra"])
 def test_live_chroma_exception_scope(monkeypatch, tmp_path, drift):
     clock = factory_cli.CHROMA_EXCEPTION_EXPIRY - (0 if drift == "expiry" else 1)
     monkeypatch.setattr(factory_cli.time, "time", lambda: clock)
@@ -70,10 +70,18 @@ def test_live_chroma_exception_scope(monkeypatch, tmp_path, drift):
     (tmp_path / "uv.lock").write_bytes(b"checked\r\n")
     data = b"different\n" if drift == "lock" else b"checked\n"
     monkeypatch.setattr(factory_cli, "CHROMA_EXCEPTION_LOCK", factory_cli.hashlib.sha256(data).hexdigest())
+    known = Mock(metadata={"Name": "CHROMADB"}, version="1.5.9")
+    unexpected = Mock(metadata={"Name": "unapproved_extra"}, version="1")
+    monkeypatch.setattr(factory_cli.importlib.metadata, "distributions",
+                        lambda: [known, unexpected] if drift == "extra" else [known])
+    manifest = b'[["chromadb","1.5.9"]]'
+    monkeypatch.setattr(factory_cli, "CHROMA_EXCEPTION_DISTRIBUTIONS", factory_cli.hashlib.sha256(manifest).hexdigest())
     if drift is None:
         factory_cli.require_chroma_exception()
     else:
         message = "has expired" if drift == "expiry" else "requires the approved"
+        if drift == "extra":
+            message = "Installed distributions differ"
         with pytest.raises(Blocked, match=message):
             factory_cli.require_chroma_exception()
 
@@ -88,6 +96,30 @@ def test_live_chroma_deadline_bounds_work_and_latches_stop(monkeypatch):
     assert cancelled.is_set()
     clock[0] = 99.0
     assert cancelled.is_set()
+
+
+def test_live_chroma_expiry_refuses_process_before_launch(monkeypatch, tmp_path):
+    from factory import process
+
+    start = Mock()
+    monkeypatch.setattr(process.subprocess, "Popen", start)
+    monkeypatch.setattr(process.time, "time", lambda: 10.0)
+    with process.limit_subprocesses(10.0), process.limit_subprocesses(None):
+        with pytest.raises(Blocked, match="has expired"):
+            process.invoke(["synthetic"], tmp_path, stage="Synthetic deadline")
+    start.assert_not_called()
+    process.require_process_window()
+
+
+def test_live_chroma_expiry_interrupts_subprocess_supervision(monkeypatch):
+    from io import BytesIO
+
+    from factory import process
+
+    child = Mock(stdin=None, stdout=BytesIO(), stderr=BytesIO(), poll=Mock(return_value=None))
+    monkeypatch.setattr(process.time, "time", lambda: 11.0)
+    with process.limit_subprocesses(10.0), pytest.raises(Blocked, match="has expired"):
+        process.bounded_output(child, Mock(), b"", 60, "Synthetic deadline")
 
 # ---------------------------------------------------------------------------
 # Model policy

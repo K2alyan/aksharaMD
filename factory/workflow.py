@@ -9,6 +9,7 @@ from .app_credential import AppCredential
 from .claude import ClaudeReviewer
 from .codex import CodexBuilder
 from .policy import Blocked, Config, Ticket, eligible, require
+from .process import limit_subprocesses
 from .publication import draft_body
 from .recovery import poll_publications
 from .resources import ProviderLimited, toolchain
@@ -47,6 +48,11 @@ class Workflow:
         self.credential = credential
 
     def run(self, ticket: Ticket, path: Path) -> None:
+        expiry = self.cancelled.deadline if isinstance(self.cancelled, ShutdownEvent) else None
+        with limit_subprocesses(expiry):
+            self._run(ticket, path)
+
+    def _run(self, ticket: Ticket, path: Path) -> None:
         issue = ticket.number
         require(
             self.config.tickets.get(issue) == ticket and bool(ticket.criteria),
