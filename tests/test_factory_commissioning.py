@@ -57,6 +57,38 @@ def test_factory_start_checks_core_runtime_before_recovery_or_github(monkeypatch
 
     assert not github.mock_calls and not ledger.mock_calls
 
+
+@pytest.mark.parametrize("drift", [None, "expiry", "version", "platform", "package", "lock"])
+def test_live_chroma_exception_scope(monkeypatch, tmp_path, drift):
+    clock = factory_cli.CHROMA_EXCEPTION_EXPIRY - (0 if drift == "expiry" else 1)
+    monkeypatch.setattr(factory_cli.time, "time", lambda: clock)
+    monkeypatch.setattr(factory_cli.sys, "version_info", (3, 11, 18) if drift == "version" else (3, 12, 16))
+    monkeypatch.setattr(factory_cli.sys, "prefix", str(tmp_path / "venv"))
+    monkeypatch.setattr(factory_cli.sysconfig, "get_platform", lambda: "linux-x86_64" if drift == "platform" else "win-amd64")
+    monkeypatch.setattr(factory_cli.importlib.metadata, "version", lambda name: "1.5.10" if drift == "package" else "1.5.9")
+    monkeypatch.setattr(factory_cli, "ROOT", tmp_path)
+    (tmp_path / "uv.lock").write_bytes(b"checked\r\n")
+    data = b"different\n" if drift == "lock" else b"checked\n"
+    monkeypatch.setattr(factory_cli, "CHROMA_EXCEPTION_LOCK", factory_cli.hashlib.sha256(data).hexdigest())
+    if drift is None:
+        factory_cli.require_chroma_exception()
+    else:
+        message = "has expired" if drift == "expiry" else "requires the approved"
+        with pytest.raises(Blocked, match=message):
+            factory_cli.require_chroma_exception()
+
+
+def test_live_chroma_deadline_bounds_work_and_latches_stop(monkeypatch):
+    clock = [99.0]
+    monkeypatch.setattr(factory_cli.time, "time", lambda: clock[0])
+    cancelled = factory_cli.ShutdownEvent(deadline=100.0)
+    assert not cancelled.is_set()
+    assert cancelled.limit_seconds(60.0) == 1.0
+    clock[0] = 100.0
+    assert cancelled.is_set()
+    clock[0] = 99.0
+    assert cancelled.is_set()
+
 # ---------------------------------------------------------------------------
 # Model policy
 # ---------------------------------------------------------------------------

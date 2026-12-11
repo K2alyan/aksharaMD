@@ -73,10 +73,24 @@ of the deferred adapters into the approved core environment must fail.
 The existing non-vision extraction routes remain available.
 
 The index exception is a separate security decision. The proposed scope
-is application-owned embedded ChromaDB indexes with fixed local tenant
-and database, no standalone ChromaDB server, and no untrusted database
-imports. The decision packet names the affected advisories, expiry and
-evidence. Shipment requires the maintainer's explicit risk disposition.
+is application-owned, single-tenant embedded indexes. The maintainer
+accepted that scope for CVE-2026-45829, CVE-2026-45830, CVE-2026-45831,
+and CVE-2026-45833 through 2027-01-07 at 21:42:22 UTC. The permanent
+approval record identifies the locked runtime, package and evidence.
+
+Task execution checks the Windows AMD64 CPython 3.12.16 virtual
+environment, ChromaDB 1.5.9, and the approved lock digest. Keep the
+controller clock synchronized. The cutoff rejects new execution and
+limits worker timeouts. Supervisory stop and recovery use existing safe
+boundaries. Automatic extension is prohibited.
+
+The controller and its isolated workers are the approved execution paths.
+Standalone servers, remote connections, multi-tenant deployments,
+untrusted database imports, and unmanaged index sharing are prohibited.
+Keep application-owned index data outside worker-accessible directories.
+Keep the controller environment private to the authorized operator.
+These access restrictions also apply to direct use of the interpreter
+or package tools outside the factory entry point.
 
 ### Deferred product workstream — optional Marker vision
 

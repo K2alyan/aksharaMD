@@ -1,6 +1,7 @@
 """Command line for the local, foreground AksharaMD factory."""
 
 import argparse
+import hashlib
 import importlib.metadata
 import importlib.util
 import json
@@ -10,6 +11,9 @@ import shutil
 import sqlite3
 import subprocess
 import sys
+import sysconfig
+import time
+from datetime import datetime
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
@@ -33,6 +37,8 @@ from .verification import Verification
 from .workflow import Agents, Workflow
 
 ROOT = Path(__file__).resolve().parents[1]
+CHROMA_EXCEPTION_EXPIRY = datetime.fromisoformat("2027-01-07T21:42:22+00:00").timestamp()
+CHROMA_EXCEPTION_LOCK = "b58103e2afc3a1b4d851ce32d18a99ce2591600a7954322fc822a04b0ca2ede5"
 
 
 def state_directory() -> Path:
@@ -68,6 +74,22 @@ def require_core_runtime() -> None:
             require(module not in sys.modules and importlib.util.find_spec(module) is None, message)
         else:
             raise Blocked(message)
+
+
+def require_chroma_exception() -> None:
+    require(time.time() < CHROMA_EXCEPTION_EXPIRY, "The core ChromaDB exception has expired")
+    message = "The ChromaDB exception requires the approved Windows CPython 3.12.16 locked core runtime"
+    require(
+        sys.implementation.name == "cpython" and sys.version_info[:3] == (3, 12, 16)
+        and sysconfig.get_platform() == "win-amd64" and sys.prefix != sys.base_prefix,
+        message,
+    )
+    try:
+        chroma = importlib.metadata.version("chromadb")
+    except importlib.metadata.PackageNotFoundError as exc:
+        raise Blocked(message) from exc
+    lock = (ROOT / "uv.lock").read_bytes().replace(b"\r\n", b"\n")
+    require(chroma == "1.5.9" and hashlib.sha256(lock).hexdigest() == CHROMA_EXCEPTION_LOCK, message)
 
 
 def doctor() -> tuple[str, str, ExecutionBoundary]:
@@ -151,6 +173,7 @@ def execute(
     specific: int | None,
 ) -> int:
     require_core_runtime()
+    require_chroma_exception()
     require(credential is not None, "A configured GitHub App is required before execution")
     if specific is not None:
         preview = plan(config, github, ledger, specific)[0]
@@ -158,8 +181,9 @@ def execute(
     github.require_publisher_policy()
     github.require_protected_branches(config.governance_mode)
     require_operational_baseline(ROOT)
-    cancelled = ShutdownEvent()
+    cancelled = ShutdownEvent(deadline=CHROMA_EXCEPTION_EXPIRY)
     with ledger.coordinator(), console_shutdown(cancelled):
+        require_chroma_exception()
         ledger.stop_file.unlink(missing_ok=True)
         ledger.recover()
         if stopping(cancelled, ledger.stop_file):

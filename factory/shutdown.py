@@ -16,12 +16,20 @@ class StopRequested(Blocked):
 
 
 class ShutdownEvent(threading.Event):
-    def __init__(self):
+    def __init__(self, *, deadline: float | None = None):
         super().__init__()
         self.interrupted = False
+        self.deadline = deadline
 
     def is_set(self) -> bool:
+        if self.deadline is not None and time.time() >= self.deadline:
+            self.set()
         return self.interrupted or super().is_set()
+
+    def limit_seconds(self, timeout: float) -> float:
+        if self.deadline is None:
+            return timeout
+        return min(timeout, self.deadline - time.time())
 
 
 def stopping(cancelled: threading.Event, marker: Path) -> bool:

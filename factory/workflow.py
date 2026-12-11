@@ -12,7 +12,7 @@ from .policy import Blocked, Config, Ticket, eligible, require
 from .publication import draft_body
 from .recovery import poll_publications
 from .resources import ProviderLimited, toolchain
-from .shutdown import StopRequested, stopping
+from .shutdown import ShutdownEvent, StopRequested, stopping
 from .state import RUNNING, Ledger
 from .verification import Verification
 
@@ -58,9 +58,11 @@ class Workflow:
         def remaining() -> int:
             if stopping(self.cancelled, self.ledger.stop_file):
                 raise StopRequested("Operator stopped factory")
-            remaining_time = int(deadline - time.monotonic())
-            require(remaining_time > 0, "Task exceeded its execution deadline")
-            return remaining_time
+            remaining_time = deadline - time.monotonic()
+            if isinstance(self.cancelled, ShutdownEvent):
+                remaining_time = self.cancelled.limit_seconds(remaining_time)
+            require(remaining_time >= 1, "Task exceeded its execution deadline")
+            return int(remaining_time)
 
         def check_admission() -> None:
             remaining()
