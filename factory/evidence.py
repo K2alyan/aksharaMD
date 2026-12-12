@@ -7,7 +7,6 @@ import os
 import re
 from pathlib import Path
 
-from .backup import plain_file
 from .policy import SECRET, require
 from .process import invoke
 from .state import Ledger, now
@@ -71,12 +70,16 @@ if ($owner -ne $identity -or -not $acl.AreAccessRulesProtected -or
     )
 
 
+def _plain_file(path: Path) -> bool:
+    return path.is_file() and not path.is_symlink()
+
+
 def import_evidence(ledger: Ledger, files: list[Path]) -> list[dict]:
     require(1 <= len(files) <= 30, "Import requires between one and 30 private evidence files")
     with ledger.coordinator(), ledger.connect() as db:
         for file in files:
             path = file.absolute()
-            require(EVIDENCE_NAME.fullmatch(path.name) is not None and plain_file(path), "Unsupported evidence file")
+            require(EVIDENCE_NAME.fullmatch(path.name) is not None and _plain_file(path), "Unsupported evidence file")
             with path.open("rb") as stream:
                 content = stream.read(MAX_EVIDENCE_BYTES + 1)
             require(
