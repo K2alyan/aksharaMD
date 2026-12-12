@@ -1,0 +1,11 @@
+{
+  "type": "object",
+  "properties": {
+    "status": {
+      "type": "string",
+      "enum": ["implemented", "blocked"]
+    }
+  },
+  "required": ["status"],
+  "additionalProperties": false
+}

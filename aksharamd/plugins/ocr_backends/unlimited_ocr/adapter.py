@@ -89,7 +89,10 @@ import tempfile
 import time
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    from transformers import PreTrainedTokenizerBase
 
 _REPO_ROOT = Path(__file__).resolve().parents[4]
 _MANIFEST = _REPO_ROOT / "benchmarks" / "pdf_benchmark_v1_manifest.json"
@@ -623,7 +626,7 @@ class _UnlimitedOcrRunner:
 
     def __init__(self) -> None:
         self._model = None
-        self._tokenizer = None
+        self._tokenizer: PreTrainedTokenizerBase | None = None
         self._loaded = False
         self._load_error: str = ""
         self._call_log: list[str] = []

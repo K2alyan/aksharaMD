@@ -32,12 +32,11 @@ def _require_fixture(rel: str) -> Path:
     return p
 
 
-def _compile_and_get_image_blocks(pdf_path: Path) -> list[dict]:
+def _compile_and_get_image_blocks(pdf_path: Path, output_dir: Path) -> list[dict]:
     """Compile a PDF and return the raw block dicts of type=IMAGE."""
     from aksharamd.compiler import Compiler
 
-    out_root = Path(pytest.__file__).parent  # arbitrary; compile() writes to <out>/<stem>/
-    compiler = Compiler(output_dir=str(out_root / "_pytest_bbox_out"))
+    compiler = Compiler(output_dir=str(output_dir))
     ctx = compiler.compile(str(pdf_path))
     assert ctx.document is not None
     return [
@@ -53,7 +52,7 @@ def _compile_and_get_image_blocks(pdf_path: Path) -> list[dict]:
 
 # ── Content-image path (embedded raster on a text-classified page) ────────────
 
-def test_embedded_image_block_carries_bbox():
+def test_embedded_image_block_carries_bbox(tmp_path):
     """de's page-1 rasterized-content image block carries bbox metadata.
 
     de is the canonical fixture: a German patent PDF whose SEQ ID motif
@@ -62,7 +61,7 @@ def test_embedded_image_block_carries_bbox():
     The block's metadata must include a `bbox` list of four floats.
     """
     pdf = _require_fixture("text/text_dense__de.pdf")
-    img_blocks = _compile_and_get_image_blocks(pdf)
+    img_blocks = _compile_and_get_image_blocks(pdf, tmp_path)
     assert img_blocks, "expected at least one IMAGE block on de"
     for b in img_blocks:
         m = b["metadata"]
@@ -80,12 +79,12 @@ def test_embedded_image_block_carries_bbox():
 
 # ── Full-page raster path (image-only page) ───────────────────────────────────
 
-def test_full_page_raster_image_block_carries_bbox_equal_to_page():
+def test_full_page_raster_image_block_carries_bbox_equal_to_page(tmp_path):
     """letter3 is a fully scanned single-page PDF. The full-page raster path
     (pdf.py L1162-1165) emits an IMAGE block whose bbox is the whole page
     rectangle."""
     pdf = _require_fixture("text/text_simple__letter3.pdf")
-    img_blocks = _compile_and_get_image_blocks(pdf)
+    img_blocks = _compile_and_get_image_blocks(pdf, tmp_path)
     # letter3 is scanned; there should be one IMAGE block corresponding to
     # the whole page raster.
     if not img_blocks:
@@ -106,10 +105,10 @@ def test_full_page_raster_image_block_carries_bbox_equal_to_page():
 
 # ── Backward compatibility ────────────────────────────────────────────────────
 
-def test_asset_id_still_present_alongside_bbox():
+def test_asset_id_still_present_alongside_bbox(tmp_path):
     """The bbox addition must not displace asset_id. Both keys coexist."""
     pdf = _require_fixture("text/text_dense__de.pdf")
-    img_blocks = _compile_and_get_image_blocks(pdf)
+    img_blocks = _compile_and_get_image_blocks(pdf, tmp_path)
     assert img_blocks
     for b in img_blocks:
         m = b["metadata"]
