@@ -16,7 +16,8 @@ class ExecutionBoundary(Protocol):
         self, cwd: Path, *args: str, scratch: Path | None = None, builder: bool = False
     ) -> list[str]:
         pass
-
+    def probe(self, directory: Path) -> None:
+        pass
     def probe(self, directory: Path) -> None: ...
 
 
