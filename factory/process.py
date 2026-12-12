@@ -13,7 +13,6 @@ import threading
 import time
 from contextlib import contextmanager, nullcontext
 from contextvars import ContextVar
-from ctypes import wintypes
 from pathlib import Path
 from tempfile import TemporaryDirectory, TemporaryFile
 
@@ -142,7 +141,7 @@ class Job:
     def __exit__(self, *_):
         if self.handle:
             close = self.kernel.CloseHandle
-            close.argtypes = [wintypes.HANDLE]
+            close.argtypes = [ctypes.wintypes.HANDLE]
             close(self.handle)
             self.handle = None
 
