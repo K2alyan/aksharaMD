@@ -29,6 +29,10 @@ def database_digest(path: Path) -> str:
         return hashlib.file_digest(stream, "sha256").hexdigest()
 
 
+def _bytes_contain_credential(content: bytes) -> bool:
+    return bool(SECRET.search(content.decode("utf-8", errors="ignore")))
+
+
 def plain_file(path: Path) -> bool:
     attrs = path.lstat()
     return (
@@ -38,8 +42,6 @@ def plain_file(path: Path) -> bool:
 
 
 def validate_snapshot(data: bytes) -> dict:
-    from .evidence import evidence_contains_credential
-
     require(0 < len(data) <= MAX_SNAPSHOT, "Invalid snapshot database size")
     with closing(sqlite3.connect(":memory:")) as db:
         db.deserialize(data)
@@ -72,7 +74,7 @@ def validate_snapshot(data: bytes) -> dict:
         if "evidence" in tables:
             for digest, content in db.execute("SELECT sha256, content FROM evidence"):
                 require(
-                    hashlib.sha256(content).hexdigest() == digest and not evidence_contains_credential(content),
+                    hashlib.sha256(content).hexdigest() == digest and not _bytes_contain_credential(content),
                     "Stored evidence checksum differs or contains credential-like data",
                 )
                 evidence_count += 1
