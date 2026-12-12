@@ -34,7 +34,8 @@ class SnapshotStorage(Protocol):
 
 
 class ToolchainProvider(Protocol):
-    def __call__(self) -> dict: ...
+    def __call__(self) -> dict:
+        pass
 
 
 def host_boundary(codex: str, platform: str = os.name) -> ExecutionBoundary:
