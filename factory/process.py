@@ -259,6 +259,9 @@ def bounded_output(child: subprocess.Popen, job: Job, data: bytes, timeout: int,
             with stdin as pipe:
                 pipe.write(data)
         except OSError:
+            # The child may exit or close stdin before all input is written.
+            # This is expected in some flows; process completion/output checks below
+            # determine final success, so ignore write-side pipe errors here.
             pass
 
     threads = [
