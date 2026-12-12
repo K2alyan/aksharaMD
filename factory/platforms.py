@@ -14,10 +14,8 @@ class ExecutionBoundary(Protocol):
 
     def command(
         self, cwd: Path, *args: str, scratch: Path | None = None, builder: bool = False
-    ) -> list[str]:
-        pass
-    def probe(self, directory: Path) -> None:
-        pass
+    ) -> list[str]: ...
+
     def probe(self, directory: Path) -> None: ...
 
 
@@ -32,13 +30,11 @@ class ProcessSupervisor(Protocol):
 class SnapshotStorage(Protocol):
     def backup(self, destination: Path) -> dict: ...
 
-    def restore(self, backup: Path, destination: Path) -> dict:
-        pass
+    def restore(self, backup: Path, destination: Path) -> dict: ...
 
 
 class ToolchainProvider(Protocol):
-    def __call__(self) -> dict:
-        pass
+    def __call__(self) -> dict: ...
 
 
 def host_boundary(codex: str, platform: str = os.name) -> ExecutionBoundary:

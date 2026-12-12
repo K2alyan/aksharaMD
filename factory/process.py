@@ -13,6 +13,7 @@ import threading
 import time
 from contextlib import contextmanager, nullcontext
 from contextvars import ContextVar
+from ctypes import wintypes
 from pathlib import Path
 from tempfile import TemporaryDirectory, TemporaryFile
 
@@ -141,7 +142,7 @@ class Job:
     def __exit__(self, *_):
         if self.handle:
             close = self.kernel.CloseHandle
-            close.argtypes = [ctypes.wintypes.HANDLE]
+            close.argtypes = [wintypes.HANDLE]
             close(self.handle)
             self.handle = None
 
@@ -258,9 +259,6 @@ def bounded_output(child: subprocess.Popen, job: Job, data: bytes, timeout: int,
             with stdin as pipe:
                 pipe.write(data)
         except OSError:
-            # The child may exit or close stdin before all input is written.
-            # This is expected in some flows; process completion/output checks below
-            # determine final success, so ignore write-side pipe errors here.
             pass
 
     threads = [
