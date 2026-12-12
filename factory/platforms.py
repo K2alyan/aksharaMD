@@ -30,7 +30,8 @@ class ProcessSupervisor(Protocol):
 class SnapshotStorage(Protocol):
     def backup(self, destination: Path) -> dict: ...
 
-    def restore(self, backup: Path, destination: Path) -> dict: ...
+    def restore(self, backup: Path, destination: Path) -> dict:
+        pass
 
 
 class ToolchainProvider(Protocol):
