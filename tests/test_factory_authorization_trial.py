@@ -295,7 +295,7 @@ def interrupted_remote(monkeypatch):
         for target in (main, ref)
     ]
 
-    def request(target, _token, endpoint, *, method="GET", payload=None):
+    def request(target, _token, endpoint, *, method="GET", payload=None) -> trial.Response:
         branch = endpoint.split("/")[1] if endpoint.startswith(("branches/", "rules/")) else ""
         if method == "PUT":
             assert target == main
@@ -333,6 +333,7 @@ def interrupted_remote(monkeypatch):
         if endpoint.startswith("rules/branches/"):
             return trial.Response(200, "", [dict(rule, ruleset_id=target.id) for rule in ruleset["rules"]])
         pytest.fail(f"Unexpected request {method} {endpoint}")
+        raise AssertionError("unreachable")
 
     monkeypatch.setattr(trial.Target, "verify", lambda *_: trial.SETUP_SETTINGS)
     monkeypatch.setattr(trial.Target, "request", request)
