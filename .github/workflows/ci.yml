@@ -47,6 +47,14 @@ jobs:
           python -m pip install pip-audit
           python -m pip_audit
 
+      - name: Untraced 100-page layout performance gate
+        env:
+          AKSHARA_REQUIRE_UNTRACED_PERFORMANCE: "1"
+        run: >-
+          python -m pytest
+          tests/test_parsers/test_layout_complexity.py::test_extraction_runtime_under_50ms_on_100_page_synthetic
+          --no-cov -q -s --tb=short
+
       - name: Run tests with coverage
         run: |
           pytest tests/ -q --tb=short \
@@ -65,7 +73,7 @@ jobs:
   integration:
     name: Integration (Python 3.11)
     runs-on: ubuntu-latest
-    if: github.event_name == 'pull_request' && github.base_ref == 'main'
+    if: github.event_name == 'pull_request'
 
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -80,8 +88,19 @@ jobs:
           sudo apt-get update -q
           sudo apt-get install -y tesseract-ocr
 
+      - name: Install uv
+        run: pip install uv==0.11.24
+
       - name: Install Python dependencies
         run: pip install -e ".[dev,ocr]" docutils
+
+      - name: Untraced 100-page layout performance gate
+        env:
+          AKSHARA_REQUIRE_UNTRACED_PERFORMANCE: "1"
+        run: >-
+          python -m pytest
+          tests/test_parsers/test_layout_complexity.py::test_extraction_runtime_under_50ms_on_100_page_synthetic
+          --no-cov -q -s --tb=short
 
       - name: Run full test suite with OCR
         run: |

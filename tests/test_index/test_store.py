@@ -29,6 +29,34 @@ def test_add_and_search(tmp_path):
     assert results[0]["metadata"]["source"] == "/tmp/report.pdf"
 
 
+def test_local_vector_store_overrides_ambient_chroma_transport(monkeypatch, tmp_path):
+    monkeypatch.setenv("CHROMA_API_IMPL", "chromadb.api.fastapi.FastAPI")
+    monkeypatch.setenv("CHROMA_SEGMENT_MANAGER_IMPL", "unconfigured.Manager")
+    monkeypatch.setenv("CHROMA_SERVER_HOST", "example.invalid")
+    monkeypatch.setenv("CHROMA_CLIENT_AUTH_PROVIDER", "unconfigured.Auth")
+    monkeypatch.setenv("ANONYMIZED_TELEMETRY", "true")
+    monkeypatch.setenv("CHROMA_OTEL_COLLECTION_ENDPOINT", "https://example.invalid")
+
+    def unexpected_server(*args, **kwargs):
+        pytest.fail("the local index must not create a Chroma HTTP client")
+
+    monkeypatch.setattr(chromadb, "HttpClient", unexpected_server)
+    path = tmp_path / "chroma"
+    store = VectorStore(path, embedding_model="test-model", vector_dimension=_DIM)
+    settings = store._client.get_settings()
+    assert settings.chroma_api_impl in {"chromadb.api.rust.RustBindingsAPI", "chromadb.api.segment.SegmentAPI"}
+    assert settings.chroma_segment_manager_impl != "unconfigured.Manager"
+    assert settings.chroma_server_host is None and settings.chroma_client_auth_provider is None
+    assert settings.anonymized_telemetry is False and settings.chroma_otel_collection_endpoint is None
+
+    store.add_chunks("/tmp/report.pdf", ["Synthetic document text"], [_FAKE_EMB], [_meta("/tmp/report.pdf")])
+    reopened = VectorStore(path)
+    assert reopened.search(_FAKE_EMB)[0]["text"] == "Synthetic document text"
+    assert reopened._collection._embedding_function is None
+    reopened.clear()
+    assert reopened.count() == 0 and reopened._collection._embedding_function is None
+
+
 def test_delete_file(tmp_path):
     store = VectorStore(tmp_path / "chroma")
     store.add_chunks("/tmp/a.pdf", ["some content"], [_FAKE_EMB], [_meta("/tmp/a.pdf")])
