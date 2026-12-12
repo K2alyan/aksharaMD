@@ -88,6 +88,9 @@ jobs:
           sudo apt-get update -q
           sudo apt-get install -y tesseract-ocr
 
+      - name: Install uv
+        run: pip install uv==0.11.24
+
       - name: Install Python dependencies
         run: pip install -e ".[dev,ocr]" docutils
 

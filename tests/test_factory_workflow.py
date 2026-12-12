@@ -276,3 +276,15 @@ def test_factory_workflow_with_real_git(tmp_path, monkeypatch, scenario, outcome
         assert CHANGES["findings"][0]["correction"] in posts[0]["body"]
     for branch in ("main", "develop"):
         assert local_git(f"--git-dir={remote}", "rev-parse", branch) == base
+
+
+def test_integration_installs_pinned_uv_before_full_suite():
+    from pathlib import Path
+
+    import yaml
+
+    workflow = Path(__file__).resolve().parents[1] / ".github/workflows/ci.yml"
+    steps = yaml.safe_load(workflow.read_text(encoding="utf-8"))["jobs"]["integration"]["steps"]
+    commands = [step.get("run", "") for step in steps]
+    suite = next(i for i, command in enumerate(commands) if "pytest tests/" in command)
+    assert "pip install uv==0.11.24" in commands[:suite]

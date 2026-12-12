@@ -3,12 +3,9 @@
 from __future__ import annotations
 
 from collections import Counter
-from typing import TYPE_CHECKING
+from typing import Protocol
 
 from .policy import SECRET
-
-if TYPE_CHECKING:
-    from .state import Ledger
 
 REDACTED = "[REDACTED]"
 RAW_FIELDS = {"stdout", "stderr", "raw_output", "command_output", "output", "prompt", "diff", "transcript"}
@@ -60,7 +57,12 @@ def verification_summary(details: dict) -> dict:
     return {"status": status, **{key: details[key] for key in CHECK_FIELDS if key in details}}
 
 
-def report(ledger: Ledger, issue: int | None = None) -> dict:
+class _ReportSource(Protocol):
+    def report_records(self, issue: int | None = None) -> tuple[list[dict], list[dict]]:
+        """Return the tasks and events in a single read-only snapshot."""
+
+
+def report(ledger: _ReportSource, issue: int | None = None) -> dict:
     tasks, events = ledger.report_records(issue)
     summaries = {}
     for task in tasks:

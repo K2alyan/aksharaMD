@@ -1221,6 +1221,7 @@ def run(args: argparse.Namespace) -> None:
         require(opening == [(d["pr"], d["head"]) for d in drafts],
                 "Opening receipts do not match the published controls")
 
+    ref_credential = None
     if args.phase in ("publish", "ci-control", "probe", "human-renew"):
         require(type(args.app_id) is int and args.app_id > 0
                 and type(args.installation_id) is int and args.installation_id > 0,
@@ -1228,7 +1229,8 @@ def run(args: argparse.Namespace) -> None:
         key = Path(os.environ["LOCALAPPDATA"]) / "AksharaMD/factory-test-publisher/publisher.pem"
         config = AppConfig(args.app_id, args.installation_id, key)
         credential = TrialCredential(config, Path.cwd(), main)
-        ref_credential = TrialCredential(config, Path.cwd(), ref)
+        if args.phase == "probe":
+            ref_credential = TrialCredential(config, Path.cwd(), ref)
         preceding_leases = [e for e in prior.get("publish", []) if e["event"] == "verified-lease"]
         require(not preceding_leases or all(
             lease_event.get(field) == value for lease_event in preceding_leases
@@ -1320,6 +1322,8 @@ def run(args: argparse.Namespace) -> None:
             record(log, "ci-ui-passed", actor=user["login"], **ui_evidence)
             probe_ci_server(log, main, admin, user["login"], ci_control, expected_policy[main.name])
         elif args.phase == "probe":
+            if ref_credential is None:
+                raise Blocked("Missing reference repository probe credential")
             skip = reconcile_app_probe(log, probe_history, probe_steps, admin, app_actor, expected_policy,
                                        allow_rule_block=args.confirm_update_rule_only) if args.resume else 0
             record(log, "maintainer-ui-confirmed", actor=user["login"], controls=list(controls.values()),
