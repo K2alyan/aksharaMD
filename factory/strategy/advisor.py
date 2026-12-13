@@ -124,6 +124,7 @@ def validate(result: dict, role: str, cards: dict) -> dict:
         for ref in dict.fromkeys(refs):
             if "[" + ref + "]" not in answer["finding"]:
                 answer["finding"] += " [" + ref + "]"
+        answer["finding"] = checked(answer["finding"], 2200)
     citation_check(answer, cards)
     if role == "alternatives":
         packages = result["packages"]

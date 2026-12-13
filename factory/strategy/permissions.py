@@ -11,7 +11,7 @@ from .store import encode
 # Count serialized bytes as a conservative bound for byte-backed input tokens.
 MAX_INPUT = 12500
 SENSITIVE = re.compile(
-    r"@|://|[\\\\/]|\b(?:private|sensitive|confidential|patient|customer name|password|credential|personal|pay|publish|release|merge|spend|buy|email|send|contact|launch|deploy|execute|upload)\b|\d{6}",
+    r"@|://|[\\/]|\b(?:private|sensitive|confidential|patient|customer name|password|credential|personal|pay|publish|release|merge|spend|buy|email|send|contact|launch|deploy|execute|upload)\b|\d{6}",
     re.I,
 )
 

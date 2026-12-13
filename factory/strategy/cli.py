@@ -104,7 +104,9 @@ def console(store: Store, read=input, write=print) -> None:
                 obj = (
                     latest(store.history())
                     if cmd == "/resume"
-                    else draft(store, text, 3 if cmd == "/research" else 1, chat=cmd != "/research")
+                    else draft(
+                        store, text, 3 if cmd == "/research" else 1, chat=cmd != "/research", confirm_replace=read
+                    )
                 )
                 if cmd == "/ask" and session:
                     run(store, obj, read, session=session)

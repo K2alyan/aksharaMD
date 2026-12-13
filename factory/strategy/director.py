@@ -15,7 +15,14 @@ CHAT = {"strategy": ()}
 VERSION = "advisory-v1"
 
 
-def draft(store: Store, brief: str, budget: int = 3, *, chat: bool = False) -> dict:
+def draft(
+    store: Store,
+    brief: str,
+    budget: int = 3,
+    *,
+    chat: bool = False,
+    confirm_replace: Callable[[str], str] | None = None,
+) -> dict:
     require(type(budget) is int and 1 <= budget <= 3, "Budget must be one to three consultations")
     history = store.history()
     for prior in history:
@@ -27,7 +34,7 @@ def draft(store: Store, brief: str, budget: int = 3, *, chat: bool = False) -> d
             )
             require(
                 not prior_jobs or not status(prior, prior_jobs).startswith("PENDING"),
-                "Use /resume for unfinished work",
+                "Use /resume for unfinished work" if prior == latest(history) else "Superseded unfinished brief",
             )
     rev = 1 + sum(e["kind"] == "objective" for e in history)
     spec = {
@@ -38,6 +45,20 @@ def draft(store: Store, brief: str, budget: int = 3, *, chat: bool = False) -> d
         "policy": VERSION,
         "evidence": retrieve(store, brief),
     }
+    # Only the latest revision can resume. Protect progress before appending a new objective.
+    active = latest(history)
+    if active:
+        items = jobs(history, active["key"])
+        if items and status(active, items).startswith("PENDING"):
+            prompt = (
+                f"Revision {active['revision']} has unfinished research. Replacing it ends /resume "
+                "even if you decline the next consultation. Prior charges and results remain. "
+                "Type replace to end recovery or press Enter to keep it: "
+            )
+            require(
+                confirm_replace is not None and confirm_replace(prompt).strip() == "replace",
+                "Use /resume for unfinished work",
+            )
     return store.append("objective", expected=len(history), key=digest(encode(spec).encode()), **spec)
 
 

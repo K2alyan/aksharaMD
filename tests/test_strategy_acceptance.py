@@ -63,6 +63,22 @@ def store(tmp_path, monkeypatch):
     return Store(tmp_path)
 
 
+def test_appended_reference_counts_toward_finding_limit():
+    room = 2200 - len(" [CELL]")
+    assert len(response(finding="x" * room)["result"]["finding"]) == 2200
+    with pytest.raises(InvalidAnswer):
+        response(finding="x" * (room + 1))
+
+
+@pytest.mark.parametrize("separator", ["/", "\\"])
+def test_path_separator_requires_explicit_consent(store, separator):
+    session = Session.authorize(lambda _: "allow")
+    obj = director.draft(store, "folder" + separator + "name", 1, chat=True)
+    with pytest.raises(Blocked, match="No approval"):
+        director.run(store, obj, lambda _: "", session=session, provider=lambda *_: pytest.fail("sent"))
+    assert session.remaining == 5
+
+
 def test_rejected_science_uses_remaining_budget_once(store):
     for i in range(3):
         director.draft(store, f"Prior {i}", 1, chat=True)
@@ -140,8 +156,31 @@ def test_valid_result_resumes_after_interruption(store, monkeypatch):
 
     with pytest.raises(KeyboardInterrupt):
         director.run(store, obj, approve, provider=send)
+    before = store.history()
+    monkeypatch.setattr("factory.strategy.cli.run", lambda *a, **kw: pytest.fail("unexpected consultation"))
+    turns = iter(["/session", "allow", "/ask Other topic", "", "/quit"])
+    console(store, read=lambda _: next(turns), write=lambda _: None)
+    assert store.history() == before
     director.run(Store(store.path.parent), obj, approve, provider=send)
     assert calls == ["science", "alternatives", "review"]
+
+
+def test_replacement_does_not_approve_new_consultation(store, monkeypatch):
+    def guarded_run(store, obj, read):
+        director.run(store, obj, read, provider=lambda *_: pytest.fail("unexpected consultation"))
+
+    monkeypatch.setattr("factory.strategy.cli.run", guarded_run)
+    obj = director.draft(store, "Interrupted")
+    store.append("result", key=obj["key"], role="science", packet_sha="synthetic", **response())
+    with pytest.raises(Blocked, match="/resume"):
+        director.draft(store, "Another topic")
+    turns = iter(["/research Another topic", "replace", "", "/quit"])
+    console(store, read=lambda _: next(turns), write=lambda _: None)
+    history = store.history()
+    current = director.latest(history)
+    assert current["brief"] == "Another topic"
+    assert not director.jobs(history, current["key"])
+    assert list(director.jobs(history, obj["key"])) == ["science"]
 
 
 def test_generated_action_does_not_force_follow_up_consent(store):
