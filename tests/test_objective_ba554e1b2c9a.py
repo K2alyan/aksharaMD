@@ -50,9 +50,11 @@ LAYOUTS = [
 
 def pdf(grid, merged=False):
     with pymupdf.open() as doc:
-        page = doc.new_page()
         right = 40 + 100 * len(grid[0])
         bottom = 50 + 36 * len(grid)
+        # Fit short tables to their page so they are not a tiny region at
+        # the top of a blank sheet. Keep every cell, boundary and label.
+        page = doc.new_page(width=right + 40, height=bottom + 50) if len(grid) == 3 else doc.new_page()
         for y in range(50, bottom + 1, 36):
             page.draw_line((40, y), (right, y))
         for x in range(40, right + 1, 100):
@@ -93,6 +95,14 @@ def variants(grid, r, c, width):
         yield name, rows
 
 
+def observed_geometry(source):
+    """Synthetic fixture diagnostics only, evaluated on assertion failure."""
+    with pymupdf.open(stream=source.data, filetype="pdf") as doc:
+        page = doc[0]
+        tables = page.find_tables(paths=page.get_drawings()).tables
+        return pymupdf.VersionBind, [(table.header.external, table.extract()) for table in tables]
+
+
 @pytest.mark.parametrize("grid,r,c,width", LAYOUTS)
 def test_incumbent(grid, r, c, width):
     source = pdf(grid)
@@ -112,7 +122,7 @@ def test_incumbent(grid, r, c, width):
         literal = task.dimensions["task_suitability"].verdict
         print(name, [d.verdict.value for d in result.detectors], result.verdict.value, literal.value)
         if name in ("same", "case", "shape"):
-            assert result.detectors[-1].verdict == Verdict.PASS
+            assert result.detectors[-1].verdict == Verdict.PASS, observed_geometry(original)
             assert (literal == Verdict.PASS) == (name != "case")
 
 
@@ -155,7 +165,7 @@ def test_paired(grid, r, c, width, geometry):
             original.content_hash,
             candidate.content_hash,
         )
-        assert receipt.findings[0] == expected[name]
+        assert receipt.findings[0] == expected[name], observed_geometry(original)
         if name not in ("duplicate", "merged"):
             assert (receipt.page, receipt.table) == (1, 1)
         assert grid[r][c] not in repr(receipt)
