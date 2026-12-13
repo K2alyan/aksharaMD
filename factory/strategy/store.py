@@ -3,6 +3,7 @@
 import hashlib
 import json
 import sqlite3
+import stat
 from contextlib import closing, contextmanager
 from datetime import UTC, datetime
 from pathlib import Path
@@ -11,6 +12,7 @@ from factory.policy import require
 
 ANCHOR = "bc41902c0422293c97b061eac6be31b0945d757406fb4c17682003edf48438bc"
 MANIFEST = "checkpoint-008.sha256"
+IO_REPARSE_TAG_MOUNT_POINT = 0xA0000003
 
 
 def digest(data: bytes) -> str:
@@ -26,11 +28,17 @@ def unpack(manifest: bytes) -> dict[str, str]:
     return {n: h.lower() for h, n in (line.split("  ", 1) for line in manifest.decode().splitlines())}
 
 
+def _linked(path: Path) -> bool:
+    # Python 3.11 exposes Windows junctions through lstat, before Path.is_junction.
+    info = path.lstat()
+    return stat.S_ISLNK(info.st_mode) or getattr(info, "st_reparse_tag", 0) == IO_REPARSE_TAG_MOUNT_POINT
+
+
 def read_archive(folder: Path) -> dict[str, bytes]:
-    require(not folder.is_symlink() and not folder.is_junction(), "Linked archive")
+    require(not _linked(folder), "Linked archive")
     records = {}
     for item in folder.rglob("*"):
-        require(not item.is_symlink() and not item.is_junction(), "Linked archive entry")
+        require(not _linked(item), "Linked archive entry")
         if item.is_dir():
             continue
         require(item.is_file() and item.stat().st_size <= 2_000_000, "Unexpected archive entry")
@@ -49,8 +57,10 @@ def read_archive(folder: Path) -> dict[str, bytes]:
 
 class Store:
     def __init__(self, folder: Path):
-        require(not folder.is_symlink() and not folder.is_junction(), "Linked strategy directory")
-        folder.mkdir(mode=0o700, parents=True, exist_ok=True)
+        try:
+            require(not _linked(folder), "Linked strategy directory")
+        except FileNotFoundError:
+            folder.mkdir(mode=0o700, parents=True)
         self.path = folder / "strategy.sqlite3"
         require(not self.path.is_symlink(), "Linked strategy database")
         with self.connection() as db:

@@ -1,5 +1,8 @@
 import hashlib
 import json
+import stat
+from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -22,6 +25,28 @@ def checkpoint(home, monkeypatch):
     manifest.write_text("\n".join(rows), encoding="utf8")
     monkeypatch.setattr(store, "ANCHOR", store.digest(manifest.read_bytes()))
     return root
+
+
+@pytest.mark.parametrize("mode, tag", [(stat.S_IFLNK, 0), (stat.S_IFDIR, 0xA0000003)])
+def test_linked_storage_rejected_without_path_is_junction(tmp_path, monkeypatch, mode, tag):
+    root = checkpoint(tmp_path, monkeypatch)
+    original = Path.lstat
+    monkeypatch.delattr(Path, "is_junction", raising=False)
+
+    def metadata(path):
+        if path == linked:
+            return SimpleNamespace(st_mode=mode, st_reparse_tag=tag)
+        return original(path)
+
+    linked = root
+    monkeypatch.setattr(Path, "lstat", metadata)
+    with pytest.raises(Blocked, match="Linked strategy directory"):
+        store.Store(root)
+    with pytest.raises(Blocked, match="Linked archive"):
+        store.read_archive(root)
+    linked = root / "1.md"
+    with pytest.raises(Blocked, match="Linked archive entry"):
+        store.read_archive(root)
 
 
 def test_40_record_migration_restart_and_tamper(tmp_path, monkeypatch):
