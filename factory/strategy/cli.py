@@ -28,6 +28,8 @@ HELP = """Write a private thought to save locally, or use:
  /research TEXT    propose and coordinate science, alternatives and independent challenge
  /follow TEXT      continue the last discussion with visible context
  /revise TEXT      re-evaluate a revised position with fresh reviews
+ /delegate [TEXT]  preview local work packages with read-only GitHub matching
+ /work [PLAN]      show handoffs or record PLAN PACKAGE ACTION [receipt]
  /resume           continue the current brief after confirmation
  /report           show findings, open questions and remaining budget
  /history          all revisions and previous findings
@@ -85,6 +87,14 @@ def console(store: Store, read=input, write=print) -> None:
                     write("Crossref unavailable or invalid response. No result accepted.")
             elif cmd in ("/report", "/history"):
                 write(report(store, cmd == "/history"))
+                if any(e["kind"] == "handoff" for e in store.history()):
+                    from .delegation import progress
+
+                    write(progress(store.history()))
+            elif cmd in ("/delegate", "/work"):
+                from .delegation import command
+
+                command(store, cmd, text, read, write)
             elif cmd == "/archive":
                 write(display_archive(store, text))
             elif cmd in ("/value", "/decision"):

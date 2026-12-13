@@ -138,6 +138,27 @@ class GitHub:
         require(type(number) is int and number > 0, "Invalid GitHub issue or PR number")
         return number
 
+    def issue_inventory(self) -> dict[int, dict]:
+        """Fixed repository, open and closed issues. Never pass a private search query."""
+        pages = self._request("issues?state=all&per_page=100", paginate=True)
+        require(bool(pages) and all(isinstance(p, list) for p in pages), "Invalid GitHub inventory")
+        issues = {}
+        for page in pages:
+            for item in page:
+                require(isinstance(item, dict), "Invalid GitHub item")
+                if "pull_request" in item:
+                    continue
+                n = self._number(item.get("number"))
+                require(
+                    n not in issues and isinstance(item.get("title"), str)
+                    and "body" in item and (item["body"] is None or isinstance(item["body"], str))
+                    and item.get("state") in ("open", "closed") and "updated_at" in item,
+                    "Invalid or unstable GitHub issue inventory",
+                )
+                issues[n] = item
+        require(bool(issues), "Empty GitHub issue inventory")
+        return issues
+
     def issue(self, number: int) -> dict:
         issue = self._request(f"issues/{self._number(number)}")
         require(

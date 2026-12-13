@@ -50,3 +50,32 @@ The pinned Claude model uses the existing first-party Claude Code subscription i
 After a clean interruption between calls use `/resume` on the current revision. It requests fresh confirmation and skips saved results. When a new question would displace an interrupted research revision with saved stages, press Enter to preserve recovery. Typing `replace` ends recovery even if you later decline the new consultation. It grants no disclosure authority. A reservation with no confirmed outcome stays blocked. Do not delete or edit journal rows to force another attempt. A named human custodian must verify the original brief, recipient and provider records externally, account for partial acceptance and record a fresh external authorization before any separately admitted retry. This console has no override. Unrelated new briefs remain possible.
 
 No launch, scheduler, issue, customer-contact, merge, release or spend authority. D-04 and operational integration are outside this change.
+
+## STRAT-003 supervised handoffs
+
+Run `python -m factory.strategy.cli` from the reviewed checkout. Enter
+
+```text
+/delegate D-04 Enforce source-linked experimental evidence for conversion replay
+```
+
+The preview reads the configured public repository's open and closed issues using GitHub CLI and your ordinary read access. It ranks titles and bodies locally, then reads up to three candidate issues with comments. GitHub can observe which IDs are read. The objective, evidence and notes stay local. Do not enter credentials or restricted content. This path requires no publisher or model. Failed inventory reads stop planning. Lexical overlap can miss duplicates or select unrelated issues. Inspect the candidates before proceeding.
+
+Type `plan` to confirm the objective for planning. The console saves the scope, evidence and assignments in the existing local journal. `/delegate` without text uses the latest completed bounded consultation brief, subject to the same preview and confirmation. After a challenged or incomplete consultation, give an explicit objective instead. A single explicit issue such as `/delegate #219 Check scorer thresholds` preserves the configured ticket and holds. Do not combine a numbered issue with a replay objective. General objectives start with comparative desk research followed by scoped characterization tests. Those assignments may recommend stopping before implementation.
+
+`/work` shows all plans. `/work PLAN` shows one handoff with its evidence, receipts and remaining blockers. Replace PLAN with the displayed ID and PACKAGE with the package code. The following actions record supervised activity from outside this console.
+
+| Command suffix after `/work PLAN PACKAGE` | Meaning |
+|---|---|
+| `approve` | Accept this proposed assignment for planning only |
+| `eligible AUTH_ID` | Record separate supervised authorization after checking dependencies and a fresh read-only plan |
+| `start OPERATOR_ID` | Record the actual responsible person after rechecking scope and collisions |
+| `submit SHA256` | Bind the deliverable and verification records to a single external bundle digest |
+| `qa SHA256 REVIEWER_ID RECEIPT_ID` | Record independent QA acceptance |
+| `security SHA256 REVIEWER_ID RECEIPT_ID` | Record independent cybersecurity acceptance |
+| `complete ACCEPTANCE_ID` | Record human acceptance after both reviews |
+| `block REASON` | Stop the assignment on dissent, exhaustion, unavailable evidence or conflict |
+
+Use distinct stable identifiers, never secret values. A changed plan requires renewed approval. Blocking is terminal for that assignment. Preserve the failed attempt and propose a revised objective for changed work. The founder verifies identities, signed receipts, actual time and deliverables separately. The console checks references, order and digest agreement. It cannot authenticate people, certify file contents or stop external processes. Budgets are supervisory stop conditions. Snapshot status and planner selection do not reserve a slot or authorize work.
+
+D-04 is a proposed synthetic validator around replay v1. Its benchmark write path lies outside autonomous scope. Obtain explicit supervised authorization before any implementation. Missing historical inputs block the custody package independently. No live study, ledger mutation, issue creation, scheduler, worker, merge or publication occurs.
