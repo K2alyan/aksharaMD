@@ -11,6 +11,7 @@ import hashlib
 import json
 import re
 from collections import Counter
+from collections.abc import Callable
 from dataclasses import dataclass
 from enum import StrEnum
 from itertools import islice
@@ -334,7 +335,9 @@ def _normalize_cell(value: object) -> str:
     return " ".join(str(value or "").split()).casefold()
 
 
-def _pdf_observations(source: SourceArtifact) -> tuple[_TextObservation, _TableObservation]:
+def _pdf_observations(
+    source: SourceArtifact, *, capture: Callable[[list], None] | None = None,
+) -> tuple[_TextObservation, _TableObservation]:
     """Inspect bounded PDF evidence with independent text/table failures."""
     if source.media_type != "application/pdf":
         error = "source media type is not application/pdf"
@@ -353,6 +356,8 @@ def _pdf_observations(source: SourceArtifact) -> tuple[_TextObservation, _TableO
     table_pages: list[int] = []
     try:
         with pymupdf.open(stream=source.data, filetype="pdf") as pdf:
+            if capture is not None and (pdf.is_repaired or pdf.needs_pass or not pdf.is_pdf):
+                raise ValueError("unsupported PDF")
             page_count = len(pdf)
             if page_count > MAX_PDF_PAGES:
                 error = f"PDF page count {page_count} exceeds limit {MAX_PDF_PAGES}"
@@ -398,6 +403,12 @@ def _pdf_observations(source: SourceArtifact) -> tuple[_TextObservation, _TableO
                                 raise OverflowError(f"source table count exceeds limit {MAX_SOURCE_TABLES}")
                             if table_cells > MAX_TABLE_CELLS:
                                 raise OverflowError(f"source table cells exceed limit {MAX_TABLE_CELLS}")
+                            if capture is not None:
+                                if table.header.external or any(
+                                    cell is None for row in table.rows for cell in row.cells
+                                ):
+                                    raise ValueError("unsupported table geometry")
+                                capture(rows)
                             signatures.append(_TableSignature(cells=cells))
                             table_pages.append(page_number)
                     except Exception as exc:  # table failure never suppresses text evidence

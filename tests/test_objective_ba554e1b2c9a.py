@@ -1,0 +1,246 @@
+"""Frozen synthetic grids. Coordinates in fixtures are zero based."""
+
+from __future__ import annotations
+
+import pymupdf
+import pytest
+
+from aksharamd.assessment import (
+    Assessor,
+    RequiredLiteralRelationship,
+    TaskProfile,
+    Verdict,
+    assess_source_candidate,
+)
+from aksharamd.assessment import source_candidate as sc
+from aksharamd.assessment.table_fidelity import Finding, _cell, _compare, _markdown, compare_table
+from tests.test_source_candidate_assessment import _candidate, _source
+
+LAYOUTS = [
+    (
+        [
+            ["Node", "Zone", "Trim", "Bias", "Limit"],
+            ["N1", "Red", "0", "+2.70 mV", "10"],
+            ["N2", "Blue", "1", "-8.00 mV", "20"],
+            ["N3", "Gray", "2", "3.50 mV", "30"],
+        ],
+        2,
+        3,
+        4,
+    ),
+    (
+        [
+            ["Metric", "2024", "2025", "Region"],
+            ["Output", "8.2 mW", "9.1 mW", "North"],
+            ["Delta", "-120 mW", "32 mW", "South"],
+        ],
+        2,
+        1,
+        3,
+    ),
+    ([["Probe", "Offset"], ["Red", "-0.50 mV"], ["Blue", "0"]], 1, 1, 3),
+    (
+        [["Line", "Mode", "Current"], ["A", "Idle", "0"], ["B", "Load", "-2.30 mA"], ["C", "Peak", "7"]],
+        2,
+        2,
+        4,
+    ),
+]
+
+
+def pdf(grid, merged=False):
+    with pymupdf.open() as doc:
+        page = doc.new_page()
+        right = 40 + 100 * len(grid[0])
+        bottom = 50 + 36 * len(grid)
+        for y in range(50, bottom + 1, 36):
+            page.draw_line((40, y), (right, y))
+        for x in range(40, right + 1, 100):
+            if merged and len(grid[0]) == 5 and x == 440:
+                page.draw_line((x, 50), (x, 122))
+                page.draw_line((x, 158), (x, bottom))
+                continue
+            page.draw_line((x, 86 if merged and len(grid[0]) != 5 and x == 140 else 50), (x, bottom))
+        for r, row in enumerate(grid):
+            for c, value in enumerate(row):
+                if value is not None and value != "":
+                    page.insert_text((48 + 100 * c, 72 + 36 * r), str(value), fontsize=9)
+        return _source(doc.tobytes(no_new_id=True))
+
+
+def md(grid):
+    rows = [grid[0], ["---"] * len(grid[0]), *grid[1:]]
+    return "\n".join("| " + " | ".join(row) + " |" for row in rows)
+
+
+def variants(grid, r, c, width):
+    flat = [v for row in grid for v in row]
+    for name in ("same", "wrapped", "case", "shape", "sign", "missing", "duplicate", "merged"):
+        rows = [row[:] for row in grid]
+        value = grid[r][c]
+        if name == "wrapped":
+            rows[r][c] = f"*{value}*" if len(grid[0]) == 5 else f"**{value}**"
+        if name == "case":
+            rows[r][c] = value.replace("m", "M")
+        if name == "sign":
+            rows[r][c] = value.replace("-", "+") if len(grid[0]) == 5 else value.removeprefix("-")
+        if name == "shape":
+            rows = [flat[i : i + width] for i in range(0, len(flat), width)]
+        if name == "missing":
+            rows.pop(r)
+        if name == "duplicate":
+            rows[3 if len(grid[0]) == 5 else (1 if r != 1 else 2)][0] = grid[r][0]
+        yield name, rows
+
+
+@pytest.mark.parametrize("grid,r,c,width", LAYOUTS)
+def test_incumbent(grid, r, c, width):
+    source = pdf(grid)
+    profile = TaskProfile(
+        purpose="Check literal",
+        required_relationships=[
+            RequiredLiteralRelationship(
+                first_literal=grid[r][0], second_literal=grid[r][c], case_sensitive=True
+            )
+        ],
+    )
+    for name, rows in variants(grid, r, c, width):
+        original = pdf(grid, True) if name == "merged" else source
+        candidate = _candidate(md(rows), source_hash=original.content_hash)
+        result = assess_source_candidate(source=original, candidate=candidate).source_comparison
+        task = Assessor().assess(source=original, candidate=candidate, task_profile=profile)
+        literal = task.dimensions["task_suitability"].verdict
+        print(name, [d.verdict.value for d in result.detectors], result.verdict.value, literal.value)
+        if name in ("same", "case", "shape"):
+            assert result.detectors[-1].verdict == Verdict.PASS
+            assert (literal == Verdict.PASS) == (name != "case")
+
+
+def test_legacy_falsey_inputs():
+    assert [sc._normalize_cell(x) for x in (None, "", 0, 0.0, False, "0")] == ["", "", "", "", "", "0"]
+
+
+@pytest.mark.parametrize("grid,r,c,width", LAYOUTS)
+@pytest.mark.parametrize("geometry", [False, True])
+def test_paired(grid, r, c, width, geometry):
+    source = pdf(grid) if geometry else None
+    pos = (r + 1, c + 1)
+    small, large = (2, 1), (1, min(width, len(grid[0])) + 1)
+    expected = {
+        "same": Finding("supported", "observed-grid"),
+        "wrapped": Finding("supported", "observed-grid"),
+        "case": Finding("contradicted", "case", pos, pos),
+        "shape": Finding(
+            "contradicted", "column-boundary", *((small, large) if len(grid[0]) < width else (large, small))
+        ),
+        "sign": Finding("contradicted", "literal", pos, pos),
+        "missing": Finding("missing", "row-key", (r + 1, 1)),
+        "duplicate": Finding("unassessed", "candidate-grid"),
+        "merged": Finding("unassessed", "source-grid"),
+    }
+    for name, rows in variants(grid, r, c, width):
+        if not geometry:
+            g = tuple(tuple(row) for row in grid) if name != "merged" else ()
+            result = _compare(g, _markdown(md(rows)))
+            if name in ("duplicate", "merged"):
+                assert result[0].status == "unassessed"
+            else:
+                assert result[0] == expected[name]
+            continue
+        original = pdf(grid, True) if name == "merged" else source
+        candidate = _candidate(md(rows))
+        receipt = compare_table(source=original, candidate=candidate)
+        assert receipt.version == "observed-grid-v1"
+        assert (receipt.source_hash, receipt.candidate_hash) == (
+            original.content_hash,
+            candidate.content_hash,
+        )
+        assert receipt.findings[0] == expected[name]
+        if name not in ("duplicate", "merged"):
+            assert (receipt.page, receipt.table) == (1, 1)
+        assert grid[r][c] not in repr(receipt)
+
+
+@pytest.mark.parametrize(
+    "value", ["-5.00 mV", "+0.50 mV", "-0.50 MV", "-0.5 mV", "-0.50e3 mV", "-0.50 \u03bcV", "0", ""]
+)
+def test_literal_changes(value):
+    original = (("ID", "Voltage"), ("A", "-0.50 mV"))
+    result = _compare(original, (original[0], ("A", value)))
+    assert result[0].status == "contradicted"
+    assert result[0].source == result[0].candidate == (2, 2)
+
+
+def test_values_and_relationships():
+    assert [_cell(x) for x in ("", 0, 0.0, False, "0")] == ["", "0", "0.0", "False", "0"]
+    with pytest.raises(ValueError):
+        _cell(None)
+    g = (("ID", "X", "Y"), ("a", "0", ""), ("b", "2", "3"))
+    assert _compare(g, (g[0], ("a", "", "0"), g[2])) == (
+        Finding("contradicted", "candidate-empty", (2, 2), (2, 2)),
+        Finding("contradicted", "source-empty", (2, 3), (2, 3)),
+    )
+    assert _compare(g, (g[0], g[2], g[1]))[0] == Finding("contradicted", "row-position", (2, 1), (3, 1))
+    assert _compare(g, (("ID", "Y", "X"), *g[1:]))[0] == Finding("contradicted", "header", (1, 2), (1, 3))
+    assert _compare(g, (g[0], ("a", "0"), g[2]))[0].status == "unassessed"
+
+
+def test_fail_closed(monkeypatch):
+    grid = LAYOUTS[2][0]
+    source = pdf(grid)
+    text = md(grid)
+
+    def check(original, candidate):
+        assert compare_table(source=original, candidate=candidate).findings[0].status == "unassessed"
+
+    for bad in (
+        text + "\n\n" + text,
+        text + "\n" + md([["ID", "Unit"], ["P", "7"]]),
+        text[:-1],
+        text.replace("0 |", "0 | extra |"),
+        text.replace("0 |", "0\u00a0 |"),
+        text.replace("Offset", "Probe"),
+        text.replace("Red", "<b>Red</b>"),
+        text.replace("Blue", "![Blue](x)"),
+    ):
+        check(source, _candidate(bad))
+    for rows in (grid, grid[:-1]):
+        incomplete = _candidate(md(rows))
+        incomplete.declared_truncated = True
+        check(source, incomplete)
+    check(source, _candidate(text, source_hash="a" * 64))
+    check(_source(b"invalid"), _candidate(text))
+    with pymupdf.open() as doc:
+        doc.new_page()
+        check(_source(doc.tobytes()), _candidate(text))
+    with pymupdf.open(stream=source.data, filetype="pdf") as doc:
+        doc.fullcopy_page(0)
+        check(_source(doc.tobytes()), _candidate(text))
+    for artifact in (source, _candidate(text)):
+        artifact.data += b"x"
+        with pytest.raises(ValueError):
+            compare_table(
+                source=artifact if artifact is source else pdf(grid),
+                candidate=_candidate(text) if artifact is source else artifact,
+            )
+    for limit in (
+        "MAX_SOURCE_TOKENS",
+        "MAX_CANDIDATE_TOKENS",
+        "MAX_TABLE_CELLS",
+        "MAX_DRAWING_COMMANDS",
+        "MAX_SOURCE_BYTES",
+        "MAX_CANDIDATE_BYTES",
+    ):
+        with monkeypatch.context() as ctx:
+            ctx.setattr(sc, limit, 1)
+            check(pdf(grid), _candidate(text))
+
+
+def test_typed_pdf_control():
+    source = pdf([["Key", "Value"], ["first", 0], ["second", False]])
+    text = md([["Key", "Value"], ["first", "0"], ["second", "False"]])
+    assert compare_table(source=source, candidate=_candidate(text)).findings[0].status == "supported"
+    assert (
+        compare_table(source=source, candidate=_candidate(text.replace("0", ""))).findings[0].reason
+        == "candidate-empty"
+    )
