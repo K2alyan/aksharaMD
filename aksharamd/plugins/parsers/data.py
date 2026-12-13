@@ -97,20 +97,33 @@ class JsonParser(ParserPlugin):
             # W_PARSE_FALLBACK so the fallback is visible (Phase 1: detection
             # only, penalty=0; see #41-A / #41 / docs/readiness-score.md).
             #
-            # Metadata carries the exception class + safe error location only.
-            # It must never carry raw file contents or exception message
-            # strings that may echo source content.
+            # Count decoded characters in the same string we slice for recovery.
+            # Never include source excerpts or decoder messages in diagnostics.
+            message = "Strict JSON parse failed; content preserved as raw text."
+            metadata: dict[str, object] = {
+                "parser": self.name,
+                "source_format": "json",
+                "exception_class": type(exc).__name__,
+                "error_location": f"line {exc.lineno} col {exc.colno}",
+                "warning_maturity": "candidate",
+            }
+            if len(text) > _MAX_JSON_CHARS:
+                omitted = len(text) - _MAX_JSON_CHARS
+                message = (
+                    f"Strict JSON parse failed. Raw text truncated at the limit of {_MAX_JSON_CHARS} "
+                    f"decoded characters (original {len(text)}, omitted {omitted})."
+                )
+                metadata.update(
+                    truncated=True,
+                    decoded_character_limit=_MAX_JSON_CHARS,
+                    original_character_count=len(text),
+                    omitted_character_count=omitted,
+                )
             ctx.warn(
                 code="W_PARSE_FALLBACK",
-                message="Strict JSON parse failed; content preserved as raw text.",
+                message=message,
                 source=str(path),
-                metadata={
-                    "parser": self.name,
-                    "source_format": "json",
-                    "exception_class": type(exc).__name__,
-                    "error_location": f"line {exc.lineno} col {exc.colno}",
-                    "warning_maturity": "candidate",
-                },
+                metadata=metadata,
             )
             blocks.append(Block(type=BlockType.CODE_BLOCK, content=text[:_MAX_JSON_CHARS], language="json", index=1))
 
