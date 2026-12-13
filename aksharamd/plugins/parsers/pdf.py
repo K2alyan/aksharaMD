@@ -8,6 +8,7 @@ import os
 import re
 import statistics
 import tempfile
+from bisect import bisect_right
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from functools import partial
@@ -145,8 +146,8 @@ from ...models.asset import Asset
 from ...models.block import Block, BlockType, ExtractionConfidence
 from ...models.document import Document
 from ...renderers.table_markdown import render_table_markdown as _render_table_markdown
-from ..base import ParserPlugin
-from ..registry import register_parser
+from ..base import ParserPlugin, ValidatorPlugin
+from ..registry import register_parser, register_plugin
 from .pdf_lists import find_bullet_lists
 from .pdf_tables.aligned_rows import extract_aligned_rows
 from .pdf_tables.normalization import cell_bbox_from_spans, cells_to_tabledata
@@ -315,7 +316,43 @@ def _tag_text_decorations(page: fitz.Page, spans: list[dict]) -> None:
                 span["strikethrough"] = True
 
 
-def _has_ruled_table(page: fitz.Page) -> bool:
+def _populated_grid(h_lines: list, v_lines: list, spans: list[dict]) -> bool:
+    """Require two populated row bands spanning the same interior divider.
+
+    Only use geometry already collected by the native pre-screen. Decline
+    complex pages rather than adding an unbounded line-by-span search.
+    """
+    if len(v_lines) * (len(h_lines) + len(spans)) > 50_000 or len(h_lines) > 256:
+        return False
+    for x, top, bottom in v_lines:
+        rules = sorted(
+            (y, left, right) for y, left, right in h_lines
+            if left + 5 < x < right - 5 and top - 2 <= y <= bottom + 2
+        )
+        if len(rules) < 3:
+            continue
+        edges = [rule[0] for rule in rules]
+        occupied: dict[int, int] = {}
+        for span in spans:
+            x0, y0, x1, y1 = span["bbox"]
+            mid = (y0 + y1) / 2
+            row = bisect_right(edges, mid)
+            if not 0 < row < len(edges) or not span["text"].strip():
+                continue
+            upper, lower = rules[row - 1], rules[row]
+            if x0 < max(upper[1], lower[1]) - 2 or x1 > min(upper[2], lower[2]) + 2:
+                continue
+            if x0 < x < x1:
+                continue
+            occupied[row] = occupied.get(row, 0) | (1 if x1 <= x else 2)
+        if sum(mask == 3 for mask in occupied.values()) >= 2:
+            return True
+    return False
+
+
+def _has_ruled_table(
+    page: fitz.Page, *, spans: list[dict] | None = None, evidence: list[bool] | None = None,
+) -> bool:
     """
     Geometry pre-screen using interior line intersection analysis.
 
@@ -354,6 +391,8 @@ def _has_ruled_table(page: fitz.Page) -> bool:
         return False
 
     if v_lines and _has_interior_intersections(h_lines, v_lines):
+        if evidence is not None and spans and page.rotation == 0:
+            evidence.append(_populated_grid(h_lines, v_lines, spans))
         return True
 
     # Fallback for tables with only horizontal row-dividers and no vertical column
@@ -998,6 +1037,7 @@ class RawPage(NamedTuple):
     content_images: list[tuple[str, bytes, tuple[float, float, float, float]]] = []
     math_bboxes: list[tuple[float, float, float, float]] = []  # bboxes of undecodable font spans (math candidates)
     rejected_candidates: list[dict] = []  # table candidates found but rejected by _is_quality_table
+    grid_review: bool = False
 
 
 def _chunk_pages(page_count: int, workers: int = _PARALLEL_IO_WORKERS) -> list[list[int]]:
@@ -1111,9 +1151,15 @@ def _extract_raw_page(pdf: fitz.Document, page_num: int, pdf_pl=None) -> RawPage
 
     tables = []
     rejected: list[dict] = []  # accumulate rejected candidates across all strategies
-    if _has_ruled_table(page):
+    evidence: list[bool] = []
+    grid_review = False
+    if _has_ruled_table(page, spans=spans, evidence=evidence):
         try:
-            for tab in page.find_tables():
+            detected = page.find_tables().tables
+            # Detected tables already go through the compiler's later V2
+            # geometry comparison. Target the independent detection gap.
+            grid_review = bool(evidence and evidence[0] and not detected)
+            for tab in detected:
                 cells = tab.extract()
                 td = cells_to_tabledata(
                     cells,
@@ -1293,6 +1339,7 @@ def _extract_raw_page(pdf: fitz.Document, page_num: int, pdf_pl=None) -> RawPage
         content_images=content_images,
         math_bboxes=math_bboxes,
         rejected_candidates=rejected,
+        grid_review=grid_review,
     )
 
 
@@ -3120,6 +3167,57 @@ def _pdfplumber_fallback(path: Path, ctx: CompilationContext) -> CompilationCont
     return ctx
 
 
+def _table_pages(blocks: list[Block]) -> set[int]:
+    """Resolve emitted table pages, preferring typed lineage."""
+    pages: set[int] = set()
+    for block in blocks:
+        if block.type != BlockType.TABLE:
+            continue
+        if block.page is not None:
+            pages.add(block.page)
+        td = block.table_data
+        if td is not None and td.stitching is not None:
+            sources = td.stitching.source_pages
+        else:
+            meta = td.metadata if td is not None else block.metadata
+            sources = meta.get("source_pages", [])
+        if isinstance(sources, (list, tuple)):
+            pages.update(p for p in sources if type(p) is int and p > 0)
+    return pages
+
+
+class _RuledGridReview(ValidatorPlugin):
+    """Review only native page hints, after page-level validators have run."""
+
+    name = "ruled_grid_review"
+    priority = 46
+
+    def execute(self, ctx: CompilationContext) -> CompilationContext:
+        doc = ctx.document
+        pending = getattr(ctx, "_native_grid_pages", ())
+        if not pending or doc is None or doc.file_type != "pdf" or ctx.parser_provided_via_adapter:
+            return ctx
+        covered = _table_pages(doc.blocks)
+        diagnostics = doc.metadata.get("table_expectation_diagnostics", {})
+        covered.update(diagnostics.get("pages_expected_not_extracted", []))
+        for warning in ctx.validation.warnings:
+            if warning.code in {"MISSING_PAGE", "W_TABLE_EXPECTED_NOT_EXTRACTED", "W_RULED_GRID_REVIEW",
+                                "W_TABLE_MISSING", "W_TABLE_GEOMETRY_LOSS"}:
+                if warning.page is not None:
+                    covered.add(warning.page)
+                elif doc.pages == 1:
+                    covered.add(1)
+        for page in sorted(set(pending) - covered):
+            ctx.warn(
+                "W_RULED_GRID_REVIEW",
+                f"Page {page}: possible ruled grid with text on both sides of a divider, "
+                "but no table block was emitted. Review the source layout.",
+                page=page,
+                metadata={"warning_maturity": "experimental", "reason": "populated_ruled_grid"},
+            )
+        return ctx
+
+
 class PDFParser(ParserPlugin):
     name = "pdf_parser"
     supported_types = ["pdf"]
@@ -3373,7 +3471,13 @@ class PDFParser(ParserPlugin):
 
         # Phase 4.5: Stitch tables split across page breaks into single tables
         page_heights = {raw.page_num: raw.height for raw in raw_pages}
+        pending = {raw.page_num for raw in raw_pages if raw.grid_review}
+        before_stitch = _table_pages(all_blocks) if pending else set()
         all_blocks = _stitch_page_break_tables(all_blocks, page_heights)
+        if pending:
+            # A legacy Markdown continuation can be absorbed without a typed profile.
+            absorbed = before_stitch - _table_pages(all_blocks)
+            setattr(ctx, "_native_grid_pages", pending - absorbed)
         for i, blk in enumerate(all_blocks):
             all_blocks[i] = blk.model_copy(update={"index": i})
         idx = len(all_blocks)
@@ -3460,3 +3564,4 @@ class PDFParser(ParserPlugin):
 
 
 register_parser("pdf", PDFParser)
+register_plugin(_RuledGridReview)
