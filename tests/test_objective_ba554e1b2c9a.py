@@ -50,23 +50,30 @@ LAYOUTS = [
 
 def pdf(grid, merged=False):
     with pymupdf.open() as doc:
-        right = 40 + 100 * len(grid[0])
-        bottom = 50 + 36 * len(grid)
-        # Fit short tables to their page so they are not a tiny region at
-        # the top of a blank sheet. Keep every cell, boundary and label.
-        page = doc.new_page(width=right + 40, height=bottom + 50) if len(grid) == 3 else doc.new_page()
-        for y in range(50, bottom + 1, 36):
+        # Sparse three-row grids can be missed or split by layout analysis.
+        # Use compact leading and a visible header, keeping all authored cells.
+        compact = len(grid) == 3
+        width, height, size = (66, 20, 12) if compact else (100, 36, 9)
+        left, baseline = (46, 64.2) if compact else (48, 72)
+        right = 40 + width * len(grid[0])
+        bottom = 50 + height * len(grid)
+        page = doc.new_page()
+        for y in range(50, bottom + 1, height):
             page.draw_line((40, y), (right, y))
-        for x in range(40, right + 1, 100):
+        for x in range(40, right + 1, width):
             if merged and len(grid[0]) == 5 and x == 440:
                 page.draw_line((x, 50), (x, 122))
                 page.draw_line((x, 158), (x, bottom))
                 continue
-            page.draw_line((x, 86 if merged and len(grid[0]) != 5 and x == 140 else 50), (x, bottom))
+            gap = merged and len(grid[0]) != 5 and x == 40 + width
+            page.draw_line((x, 50 + height if gap else 50), (x, bottom))
         for r, row in enumerate(grid):
+            font = "hebo" if compact and r == 0 else "helv"
             for c, value in enumerate(row):
                 if value is not None and value != "":
-                    page.insert_text((48 + 100 * c, 72 + 36 * r), str(value), fontsize=9)
+                    page.insert_text(
+                        (left + width * c, baseline + height * r), str(value), fontsize=size, fontname=font
+                    )
         return _source(doc.tobytes(no_new_id=True))
 
 
@@ -96,7 +103,7 @@ def variants(grid, r, c, width):
 
 
 def observed_geometry(source):
-    """Synthetic fixture diagnostics only, evaluated on assertion failure."""
+    """Observe the actual backend grid independently of either assessment."""
     with pymupdf.open(stream=source.data, filetype="pdf") as doc:
         page = doc[0]
         tables = page.find_tables(paths=page.get_drawings()).tables
@@ -254,3 +261,28 @@ def test_typed_pdf_control():
         compare_table(source=source, candidate=_candidate(text.replace("0", ""))).findings[0].reason
         == "candidate-empty"
     )
+
+
+@pytest.mark.parametrize("grid", [layout[0] for layout in LAYOUTS])
+def test_backend_preserves_authored_grid(grid):
+    version, observed = observed_geometry(pdf(grid))
+    assert observed == [(False, grid)], version
+
+
+def test_detection_passes(monkeypatch):
+    grid = LAYOUTS[1][0]
+    source = pdf(grid)
+    candidate = _candidate(md(grid), source_hash=source.content_hash)
+    original = pymupdf.Page.find_tables
+    calls = []
+
+    def counted(page, *args, **kwargs):
+        calls.append(page.number)
+        return original(page, *args, **kwargs)
+
+    monkeypatch.setattr(pymupdf.Page, "find_tables", counted)
+    for sequence in ((compare_table,), (assess_source_candidate,), (assess_source_candidate, compare_table)):
+        calls.clear()
+        for assess in sequence:
+            assess(source=source, candidate=candidate)
+        assert calls == [0] * len(sequence)

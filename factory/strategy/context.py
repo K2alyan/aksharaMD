@@ -17,7 +17,7 @@ ROOT = Path(__file__).resolve().parents[2]
 PINS = {
     "LINK": [
         "aksharamd/assessment/source_candidate.py",
-        "8106dfa2028153b57bde84be13eaa7a93978989b79ddbf376fa49551ab02d966",
+        "f52db47d4b18448b23195c368f5f20068563ac4ddc310bf90538d7fc29e2a949",
     ],
     "V1": [
         "docs/evaluation/V1_CLAIMS_SUMMARY.md",
@@ -54,7 +54,7 @@ PINS = {
     ],
     "V2": [
         "docs/evaluation/V2_SOURCE_CANDIDATE_CONTRACT.md",
-        "46fa85e762227e379c669ae8116c1aa8c087d20e5481b4c994bea2d3492dd30c",
+        "c8519630375e63a55c84738f366586ef030f9f45bc04edb38756cd1ff5ba3b17",
     ],
     "HUMAN": [
         "docs/conversion-fidelity/lookup-study.md",
