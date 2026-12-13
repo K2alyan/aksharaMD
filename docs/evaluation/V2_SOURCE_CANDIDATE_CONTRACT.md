@@ -94,3 +94,62 @@ version, configuration ID, declared source hash, artifact hashes, policy ID,
 schema version, and implementation version are carried in the result. This
 makes the API suitable for deterministic exploratory rescoring while keeping
 the original V1 files immutable.
+
+
+## Optional observed-grid-v1 companion
+
+Call `aksharamd.assessment.table_fidelity.compare_table` separately for one
+observed rectangular PDF grid and one standalone UTF-8 Markdown pipe table.
+This local diagnostic has its own version. V2 detectors, serialized receipts,
+scores, policy and CLI remain unchanged. Each call does at most one table
+detection pass per page. Calling both APIs independently repeats that work.
+
+A runnable example from the repository root uses only synthetic test inputs.
+
+```python
+from aksharamd.assessment.table_fidelity import compare_table
+from tests.test_objective_ba554e1b2c9a import pdf, md
+from tests.test_source_candidate_assessment import _candidate
+
+rows = [["Probe", "Offset"], ["Red", "-0.50 mV"], ["Blue", "0"]]
+result = compare_table(source=pdf(rows), candidate=_candidate(md(rows).replace("mV", "MV")))
+print(result.version, result.page, result.table, result.findings)
+# observed-grid-v1, page 1, table 1, contradicted case at (2, 2) on both sides
+```
+
+Both SHA-256 digests bind the observations to the supplied bytes. Changed bytes
+without an updated identity raise ValueError. A conflicting declared source or
+declared truncation prevents comparison. A hash alone cannot prove generation
+or completeness. Positions are one-based (row, column) within the sole table.
+For (r, c), look up the row key at (r, 1) and header at (1, c). The candidate
+header is the first pipe line, with a delimiter line before the body. No raw
+cell text or paths are included. A grid-wide result has no cell positions.
+
+- **supported** means equal observed dimensions, order, associations and visible
+  literals after collapsing ordinary spaces, tabs and line breaks.
+- **contradicted** identifies different case, literals (including sign, magnitude,
+  exponent and displayed precision), explicitly empty versus populated cells,
+  extra keys, changed headers or positions. A width change stops alignment at
+  the first divergent boundary, pointing to the next cell on each side. A
+  changed header points to its new position or the replacement at the same
+  position. Cells under an unmatched header have no inferred correspondence.
+- **missing** means a source row key was absent from the complete accepted
+  candidate grid. Its candidate position is absent. A renamed key also creates
+  an extra row. An explicit empty cell differs from zero. A short row gives
+  insufficient evidence to tell which cell was omitted.
+- **unassessed** covers unavailable evidence, limits and unsupported grids.
+  Require one internal first-row header, unique nonempty labels and first-column
+  keys, at least two rows and columns, and explicit leading and trailing pipes.
+  Reject detected spans, ragged rows, ambiguous separator lines, multiple detected
+  tables, raw nonordinary whitespace, escapes and unsupported inline tokens.
+  Compare rendered text, including emphasis and inline code. No links or images
+  are fetched. PDF extraction normally returns strings or gaps. Numeric zero and
+  False stringify explicitly in the companion. None is an unsupported gap.
+  Legacy signature normalization still collapses falsey typed inputs.
+
+Use cooperative inputs under the existing local work limits plus a one-million
+character candidate cap. This is no hostile-file sandbox. Undetected tables,
+incorrect geometry, silent truncation and erroneous source text can escape
+observation. The first row and column roles are supplied assumptions. There
+is no unit conversion, numeric tolerance, inference of significant figures,
+semantic certification, whole-document clearance or execution authority.
