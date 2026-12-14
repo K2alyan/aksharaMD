@@ -50,6 +50,36 @@ def _summarise_json(obj, depth: int = 0, max_depth: int = 3) -> list[str]:
     return lines
 
 
+_JSONL_PARAGRAPH_LIMIT = 50
+_JSONL_SAMPLE_LIMIT = 10
+
+
+def _warn_preview_limit(
+    ctx: CompilationContext, parser: str, source_format: str, *,
+    available: int = 0, record_limit: int = 0,
+    characters: int = 0, character_basis: str = "decoded_source",
+) -> None:
+    details = []
+    metadata: dict[str, object] = {
+        "parser": parser, "source_format": source_format, "warning_maturity": "candidate",
+    }
+    if available > record_limit:
+        details.append(f"Preview limited to the first {record_limit} of {available} available records.")
+        metadata.update(
+            record_limit=record_limit, available_record_count=available,
+            omitted_record_count=available - record_limit,
+        )
+    if characters > _MAX_JSON_CHARS:
+        label = "Serialized sample" if character_basis == "serialized_sample" else "Decoded JSON source preview"
+        details.append(f"{label} clipped to {_MAX_JSON_CHARS} of {characters} characters.")
+        metadata.update(
+            character_basis=character_basis, character_limit=_MAX_JSON_CHARS,
+            original_character_count=characters, omitted_character_count=characters - _MAX_JSON_CHARS,
+        )
+    if details:
+        ctx.warn(code="W_PREVIEW_LIMIT", message=" ".join(details), source=str(ctx.source), metadata=metadata)
+
+
 class JsonParser(ParserPlugin):
     name = "json_parser"
     supported_types = ["json"]
@@ -85,6 +115,7 @@ class JsonParser(ParserPlugin):
                     index=2,
                 ))
             else:
+                _warn_preview_limit(ctx, self.name, "json", characters=len(text))
                 blocks.append(Block(
                     type=BlockType.CODE_BLOCK,
                     content=text[:_MAX_JSON_CHARS] + "\n... (truncated)",
@@ -168,6 +199,7 @@ class JsonlParser(ParserPlugin):
         # plain-text-per-line AND emit W_PARSE_FALLBACK so the fallback is
         # visible (Phase 1: detection only, penalty=0; see #41-A).
         all_plain = len(parsed_lines) == 0 and plain_lines
+        source_format = "ndjson" if path.suffix.lower() == ".ndjson" else "jsonl"
         if all_plain:
             parsed_lines = plain_lines
             # Never include the failing record text in metadata — only the
@@ -177,7 +209,11 @@ class JsonlParser(ParserPlugin):
                 code="W_PARSE_FALLBACK",
                 message=(
                     "Strict JSONL parse failed on every non-empty record; "
-                    "content preserved as raw text-per-line."
+                    + (
+                        f"preview limited to the first {_JSONL_PARAGRAPH_LIMIT} non-empty lines."
+                        if len(plain_lines) > _JSONL_PARAGRAPH_LIMIT
+                        else "content preserved as raw text-per-line."
+                    )
                 ),
                 source=str(path),
                 metadata={
@@ -206,7 +242,7 @@ class JsonlParser(ParserPlugin):
                 source=str(path),
                 metadata={
                     "parser": self.name,
-                    "source_format": "ndjson" if path.suffix.lower() == ".ndjson" else "jsonl",
+                    "source_format": source_format,
                     "exception_class": first_failure_class,
                     "error_location": f"file line {first_failure_line}",
                     "record_total": total,
@@ -225,7 +261,11 @@ class JsonlParser(ParserPlugin):
             first = parsed_lines[0]
             if all_plain or isinstance(first, str):
                 # Plain-text records — emit as paragraphs (up to 50)
-                for i, record in enumerate(parsed_lines[:50]):
+                _warn_preview_limit(
+                    ctx, self.name, source_format,
+                    available=len(parsed_lines), record_limit=_JSONL_PARAGRAPH_LIMIT,
+                )
+                for i, record in enumerate(parsed_lines[:_JSONL_PARAGRAPH_LIMIT]):
                     text = record.strip() if isinstance(record, str) else str(record)
                     if text:
                         blocks.append(Block(type=BlockType.PARAGRAPH, content=text, index=i + 1))
@@ -234,7 +274,12 @@ class JsonlParser(ParserPlugin):
                 if isinstance(first, dict):
                     schema = "Keys: " + ", ".join(f"`{k}`" for k in list(first.keys())[:30])
                     blocks.append(Block(type=BlockType.PARAGRAPH, content=schema, index=1))
-                sample = _json.dumps(parsed_lines[:10], indent=2)
+                sample = _json.dumps(parsed_lines[:_JSONL_SAMPLE_LIMIT], indent=2)
+                _warn_preview_limit(
+                    ctx, self.name, source_format,
+                    available=len(parsed_lines), record_limit=_JSONL_SAMPLE_LIMIT,
+                    characters=len(sample), character_basis="serialized_sample",
+                )
                 blocks.append(Block(
                     type=BlockType.CODE_BLOCK,
                     content=sample[:_MAX_JSON_CHARS],
