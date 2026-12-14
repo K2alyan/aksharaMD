@@ -59,7 +59,7 @@ _ADMONITION_CLASSES = frozenset({"note", "warning", "tip", "important", "caution
 
 _SKIP_TAGS = {
     "nav", "header", "aside", "script", "style",
-    "noscript", "iframe", "form", "menu", "menuitem",
+    "noscript", "iframe", "form", "menu", "menuitem", "template",
 }
 
 # CSS class patterns for navigation/boilerplate elements not captured by tag names.
@@ -116,7 +116,15 @@ def _html_table_to_tabledata(table: Tag, page: int | None = None) -> TableData |
     max_col = 0
     row_count = len(all_trs)
 
+    # TableData models explicit source rows only. A cell cannot occupy slots
+    # in a different row group, even when two tbody elements look identical.
+    group_end = 0
     for r_idx, tr in enumerate(all_trs):
+        if r_idx == group_end:
+            group_end += 1
+            while group_end < row_count and all_trs[group_end].parent is tr.parent:
+                group_end += 1
+        remaining = group_end - r_idx
         c_idx = 0
         for cell_tag in tr.find_all(['th', 'td'], recursive=False):
             if not isinstance(cell_tag, Tag):
@@ -132,12 +140,13 @@ def _html_table_to_tabledata(table: Tag, page: int | None = None) -> TableData |
                 colspan = 1
             rowspan_attr = cell_tag.get('rowspan')
             try:
-                rowspan = max(1, int(rowspan_attr)) if isinstance(rowspan_attr, str) else 1
+                rowspan = int(rowspan_attr) if isinstance(rowspan_attr, str) else 1
             except (ValueError, TypeError):
                 rowspan = 1
             # Cap spans to prevent runaway
             colspan = min(colspan, 50)
-            rowspan = min(rowspan, 50)
+            # HTML rowspan=0 extends through the rest of the current group.
+            rowspan = min(max(1, rowspan or remaining), remaining, 50)
 
             cell_text = cell_tag.get_text(separator=' ', strip=True)
             is_th = cell_tag.name == 'th'
@@ -250,7 +259,12 @@ def _list_parts(item: Tag) -> Iterator[str | Tag]:
         yield " ".join(words)
 
 
-def _list_to_lines(element: Tag, ordered: bool, depth: int = 0) -> list[str]:
+def _list_to_lines(element: Tag, ordered: bool, depth: int = 0) -> tuple[list[str], bool]:
+    if depth >= _MAX_DEPTH:
+        # BeautifulSoup walks visible descendants without Python recursion.
+        text = element.get_text(separator=" ", strip=True)
+        return ([f"{'  ' * depth}{text}"] if text else []), True
+    flattened = False
     lines = []
     indent = "  " * depth
     items = element.find_all("li", recursive=False)
@@ -267,7 +281,8 @@ def _list_to_lines(element: Tag, ordered: bool, depth: int = 0) -> list[str]:
         marker = prefix
         for part in _list_parts(li):
             if isinstance(part, Tag):
-                nested = _list_to_lines(part, ordered=part.name == "ol", depth=depth + 1)
+                nested, limited = _list_to_lines(part, ordered=part.name == "ol", depth=depth + 1)
+                flattened |= limited
                 if nested and marker == prefix:
                     lines.append(f"{indent}{prefix}")
                     marker = " " * len(prefix)
@@ -276,7 +291,7 @@ def _list_to_lines(element: Tag, ordered: bool, depth: int = 0) -> list[str]:
                 lines.append(f"{indent}{marker} {part}")
                 marker = " " * len(prefix)
         ordinal += step  # Even an empty item occupies a position.
-    return lines
+    return lines, flattened
 
 
 _MAX_DEPTH = 100  # guard against pathologically nested HTML causing RecursionError
@@ -345,6 +360,7 @@ def _walk(
     idx: list[int],
     depth: int = 0,
     source_path: Path | None = None,
+    in_definition: bool = False,
 ) -> None:
     """
     Recursive traversal that processes direct children one at a time.
@@ -357,7 +373,7 @@ def _walk(
     # Shared and incomplete definitions can mix inline runs and blocks.
     children = (
         _text_and_blocks(element, _BLOCK_TAGS - {"span", "label"})
-        if element.name in {"dt", "dd"} else element.children
+        if in_definition else element.children
     )
     for child in children:
         if isinstance(child, NavigableString):
@@ -438,11 +454,12 @@ def _walk(
 
         # ── Lists ──────────────────────────────────────────────────────────────
         elif tag in ("ul", "ol"):
-            lines = _list_to_lines(child, ordered=(tag == "ol"))
+            lines, flattened = _list_to_lines(child, ordered=(tag == "ol"))
             if lines:
                 blocks.append(Block(
                     type=BlockType.LIST,
                     content="\n".join(lines),
+                    metadata={"list_depth_limited": True} if flattened else {},
                     index=idx[0],
                 ))
                 idx[0] += 1
@@ -534,8 +551,9 @@ def _walk(
         elif tag in _CONTAINER_TAGS or tag not in _STRUCTURAL_TAGS:
             if tag in _INLINE_TAGS:
                 continue
-            if tag in {"dt", "dd"} or _has_block_children(child):
-                _walk(child, blocks, assets, idx, depth + 1, source_path)
+            definition = in_definition or tag in {"dt", "dd"}
+            if definition or _has_block_children(child):
+                _walk(child, blocks, assets, idx, depth + 1, source_path, in_definition=definition)
             else:
                 # Leaf container: only text + inline tags — emit full text directly
                 text = child.get_text(separator=" ", strip=True)
@@ -557,14 +575,14 @@ class HTMLParser(ParserPlugin):
         html = _read_file(path)
         soup = BeautifulSoup(html, "html.parser")
 
+        # Inert template subtrees must not supply a document title or assets.
+        for tag in soup.find_all(_SKIP_TAGS):
+            tag.decompose()
+
         title: str | None = None
         title_tag = soup.find("title")
         if title_tag:
             title = title_tag.get_text(strip=True)
-
-        # Remove boilerplate before traversal
-        for tag in soup.find_all(_SKIP_TAGS):
-            tag.decompose()
 
         # Remove navigation/boilerplate elements identified by CSS class rather than tag name
         for tag in soup.find_all(True, class_=_SKIP_CLASSES):
@@ -577,6 +595,16 @@ class HTMLParser(ParserPlugin):
         _body = soup.find("body") or soup
         body: Tag = _body if isinstance(_body, Tag) else soup
         _walk(body, blocks, assets, idx, source_path=path)
+        if any(b.metadata.get("list_depth_limited") for b in blocks):
+            ctx.warn(
+                code="W_HTML_LIST_DEPTH",
+                message=(
+                    f"List nesting beyond {_MAX_DEPTH} levels was reduced to text. "
+                    "Deeper numbering and hierarchy may be lost."
+                ),
+                source=str(path),
+                metadata={"parser": self.name, "depth_limit": _MAX_DEPTH, "warning_maturity": "candidate"},
+            )
 
         doc = Document(
             source=str(path),
