@@ -193,6 +193,8 @@ class XlsxParser(ParserPlugin):
             rows_added = 0
             clipped_merges = 0
             clipped_cells = 0
+            formulas_without_values = 0
+            formula_read_failed = not read_only and ws_f is None
 
             # Normal worksheets materialize missing cells through max_row.
             # Capture dimensions before iteration so the cap cannot grow the sheet.
@@ -269,13 +271,14 @@ class XlsxParser(ParserPlugin):
                             # (openpyxl raises on some malformed formulas / merged
                             # cell shadows).  Fall back to the display-only value
                             # rather than aborting the whole sheet parse.
-                            pass
+                            formula_read_failed = True
 
                     if raw_val is not None:
                         display = _trunc(str(raw_val))
                         if len(display) > _CELL_TEXT_MAX:
                             clipped_cells += 1
                     elif formula:
+                        formulas_without_values += 1
                         display = formula
                     else:
                         display = ""
@@ -294,6 +297,29 @@ class XlsxParser(ParserPlugin):
                         metadata=span_metadata,
                     ))
                 rows_added = r_idx + 1
+
+            if formula_read_failed:
+                ctx.warn(
+                    code="W_XLSX_FORMULA_UNAVAILABLE",
+                    message=f"Sheet {sheet_number} could not be fully checked for formula expressions.",
+                    source=str(path),
+                    metadata={"parser": self.name, "sheet_number": sheet_number, "warning_maturity": "candidate"},
+                )
+            if formulas_without_values:
+                ctx.warn(
+                    code="W_XLSX_FORMULA_NO_VALUE",
+                    message=(
+                        f"Sheet {sheet_number} shows formula text for {formulas_without_values} preview "
+                        "cells without a readable cached value. No result was calculated."
+                    ),
+                    source=str(path),
+                    metadata={
+                        "parser": self.name,
+                        "sheet_number": sheet_number,
+                        "formula_count": formulas_without_values,
+                        "warning_maturity": "candidate",
+                    },
+                )
 
             if clipped_cells:
                 ctx.warn(
@@ -344,7 +370,12 @@ class XlsxParser(ParserPlugin):
             populated_row_count = len(populated_rows)
 
             # Check for two-column key-value layout
-            if not clipped_merges and _is_kv_region(cells, populated_row_count, col_count):
+            # A key/value entry cannot carry both the expression and its cached value.
+            if (
+                not clipped_merges
+                and _is_kv_region(cells, populated_row_count, col_count)
+                and not any(cell.formula for cell in cells)
+            ):
                 kv_group = _xlsx_cells_to_kv_group(cells, sheet_name)
                 if kv_group is not None:
                     kv_block = Block.from_key_value_group(
