@@ -483,6 +483,20 @@ class FeedParser(ParserPlugin):
             blocks.append(Block(type=BlockType.METADATA, content=f"Source: {feed_link}", index=2))
 
         idx = len(blocks)
+        if len(feed.entries) > _MAX_FEED_ITEMS:
+            total = len(feed.entries)
+            ctx.warn(
+                code="W_FEED_ENTRY_LIMIT",
+                message=f"Feed preview limited to the first {_MAX_FEED_ITEMS} of {total} parsed entries.",
+                source=str(path),
+                metadata={
+                    "parser": self.name,
+                    "entry_limit": _MAX_FEED_ITEMS,
+                    "available_entry_count": total,
+                    "omitted_entry_count": total - _MAX_FEED_ITEMS,
+                    "warning_maturity": "candidate",
+                },
+            )
         for entry in feed.entries[:_MAX_FEED_ITEMS]:
             entry_title   = entry.get("title", "").strip()
             entry_summary = (entry.get("summary") or entry.get("content", [{}])[0].get("value", "")).strip()
