@@ -37,11 +37,13 @@ def _build_merged_ranges(ws) -> tuple[dict[tuple[int, int], tuple[int, int]], se
         for rng in ws.merged_cells.ranges:
             mr = rng.min_row - 1
             mc = rng.min_col - 1
+            if mr >= _MAX_ROWS_PER_SHEET + 1 or mc >= _MAX_COLS:
+                continue
             row_span = rng.max_row - rng.min_row + 1
             col_span = rng.max_col - rng.min_col + 1
             masters[(mr, mc)] = (row_span, col_span)
-            for row in range(rng.min_row, rng.max_row + 1):
-                for col in range(rng.min_col, rng.max_col + 1):
+            for row in range(rng.min_row, min(rng.max_row, _MAX_ROWS_PER_SHEET + 1) + 1):
+                for col in range(rng.min_col, min(rng.max_col, _MAX_COLS) + 1):
                     if row != rng.min_row or col != rng.min_col:
                         slaves.add((row - 1, col - 1))
     except Exception:
@@ -186,6 +188,7 @@ class XlsxParser(ParserPlugin):
             cells: list[TableCell] = []
             col_count = 0
             rows_added = 0
+            clipped_merges = 0
 
             # Normal worksheets materialize missing cells through max_row.
             # Capture dimensions before iteration so the cap cannot grow the sheet.
@@ -203,6 +206,13 @@ class XlsxParser(ParserPlugin):
                         continue
 
                     row_span, col_span = masters.get((r_idx, c_idx), (1, 1))
+
+                    span_metadata = {}
+                    if r_idx + row_span > row_limit or c_idx + col_span > _MAX_COLS:
+                        span_metadata = {"source_row_span": row_span, "source_column_span": col_span}
+                        row_span = min(row_span, row_limit - r_idx)
+                        col_span = min(col_span, _MAX_COLS - c_idx)
+                        clipped_merges += 1
 
                     # Get cached display value
                     raw_val = cell.value
@@ -244,6 +254,7 @@ class XlsxParser(ParserPlugin):
                         formula=formula,
                         data_type=data_type or (cell.data_type if hasattr(cell, 'data_type') else None),
                         number_format=number_format,
+                        metadata=span_metadata,
                     ))
                 rows_added = r_idx + 1
 
@@ -253,6 +264,8 @@ class XlsxParser(ParserPlugin):
                 limits.update(worksheet_rows=worksheet_rows, row_limit=_MAX_ROWS_PER_SHEET + 1)
             if worksheet_columns and worksheet_columns > _MAX_COLS:
                 limits.update(worksheet_columns=worksheet_columns, column_limit=_MAX_COLS)
+            if clipped_merges:
+                limits["clipped_merge_count"] = clipped_merges
             if limits:
                 ctx.warn(
                     code="W_XLSX_PREVIEW_LIMIT",
@@ -277,7 +290,7 @@ class XlsxParser(ParserPlugin):
             populated_row_count = len(populated_rows)
 
             # Check for two-column key-value layout
-            if _is_kv_region(cells, populated_row_count, col_count):
+            if not clipped_merges and _is_kv_region(cells, populated_row_count, col_count):
                 kv_group = _xlsx_cells_to_kv_group(cells, sheet_name)
                 if kv_group is not None:
                     kv_block = Block.from_key_value_group(
