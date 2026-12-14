@@ -174,7 +174,7 @@ class XlsxParser(ParserPlugin):
         blocks: list[Block] = []
         idx = 0
 
-        for sheet_name in wb.sheetnames:
+        for sheet_number, sheet_name in enumerate(wb.sheetnames, start=1):
             ws = wb[sheet_name]
             ws_f = wb_f[sheet_name] if wb_f is not None else None
 
@@ -246,6 +246,28 @@ class XlsxParser(ParserPlugin):
                         number_format=number_format,
                     ))
                 rows_added = r_idx + 1
+
+            # Report extents before key-value conversion can exit the sheet early.
+            limits: dict[str, int] = {}
+            if worksheet_rows and worksheet_rows > _MAX_ROWS_PER_SHEET + 1:
+                limits.update(worksheet_rows=worksheet_rows, row_limit=_MAX_ROWS_PER_SHEET + 1)
+            if worksheet_columns and worksheet_columns > _MAX_COLS:
+                limits.update(worksheet_columns=worksheet_columns, column_limit=_MAX_COLS)
+            if limits:
+                ctx.warn(
+                    code="W_XLSX_PREVIEW_LIMIT",
+                    message=(
+                        f"Sheet {sheet_number} extends beyond the workbook preview. "
+                        "Check the source for additional values."
+                    ),
+                    source=str(path),
+                    metadata={
+                        "parser": self.name,
+                        "sheet_number": sheet_number,
+                        "warning_maturity": "candidate",
+                        **limits,
+                    },
+                )
 
             if not cells:
                 continue
