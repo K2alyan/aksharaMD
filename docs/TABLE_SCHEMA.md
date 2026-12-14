@@ -95,8 +95,10 @@ Array formulas store their expression at the anchor cell. Excel data table
 definitions provide no expression string, so `formula` stays null and
 `W_XLSX_FORMULA_DATA_TABLE` counts the visible definitions per sheet.
 Both kinds preserve `formula_kind` (`array` or `dataTable`) and the source
-`formula_range` in the anchor's metadata. The parser does not expand the
-range or copy the formula into other cells.
+`formula_range` in the anchor's metadata. The range is unvalidated and can
+be null when absent. The block checksum excludes this metadata, so equal
+checksums cannot establish that formula ranges match. The parser does not
+expand the range or copy the formula into other cells.
 
 For files above the threshold (`read_only=True` mode) and for XLS files,
 formulas are not extracted and `span_detection` is `"unsupported"`.
