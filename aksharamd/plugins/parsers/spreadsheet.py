@@ -156,6 +156,7 @@ class XlsxParser(ParserPlugin):
 
     def execute(self, ctx: CompilationContext) -> CompilationContext:
         import openpyxl
+        from openpyxl.worksheet.formula import ArrayFormula, DataTableFormula
 
         path = Path(ctx.source)
         file_size = path.stat().st_size
@@ -175,6 +176,16 @@ class XlsxParser(ParserPlugin):
                 wb_f = openpyxl.load_workbook(str(path), read_only=False, data_only=False)
             except Exception:
                 wb_f = None
+        else:
+            ctx.warn(
+                code="W_XLSX_STREAMING_LIMIT",
+                message=(
+                    "Streaming mode skips formula expressions and merged ranges. "
+                    "Cells with no cached formula result may appear blank."
+                ),
+                source=str(path),
+                metadata={"parser": self.name, "warning_maturity": "candidate"},
+            )
 
         blocks: list[Block] = []
         idx = 0
@@ -194,6 +205,7 @@ class XlsxParser(ParserPlugin):
             clipped_merges = 0
             clipped_cells = 0
             formulas_without_values = 0
+            data_tables = 0
             formula_read_failed = not read_only and ws_f is None
 
             # Normal worksheets materialize missing cells through max_row.
@@ -244,9 +256,9 @@ class XlsxParser(ParserPlugin):
 
                     row_span, col_span = masters.get((r_idx, c_idx), (1, 1))
 
-                    span_metadata = {}
+                    cell_metadata: dict[str, object] = {}
                     if r_idx + row_span > row_limit or c_idx + col_span > _MAX_COLS:
-                        span_metadata = {"source_row_span": row_span, "source_column_span": col_span}
+                        cell_metadata = {"source_row_span": row_span, "source_column_span": col_span}
                         row_span = min(row_span, row_limit - r_idx)
                         col_span = min(col_span, _MAX_COLS - c_idx)
                         clipped_merges += 1
@@ -262,7 +274,19 @@ class XlsxParser(ParserPlugin):
                             fc = ws_f.cell(r_idx + 1, c_idx + 1)
                             data_type = fc.data_type
                             if fc.data_type == 'f':
-                                formula = fc.value
+                                value = fc.value
+                                if isinstance(value, (ArrayFormula, DataTableFormula)):
+                                    # Only the anchor carries the range definition.
+                                    cell_metadata.update(formula_kind=value.t, formula_range=value.ref)
+                                if isinstance(value, DataTableFormula):
+                                    data_tables += 1
+                                else:
+                                    expression = value.text if isinstance(value, ArrayFormula) else value
+                                    # openpyxl can return just "=" for an empty formula tag.
+                                    if isinstance(expression, str) and expression.strip() not in ("", "="):
+                                        formula = expression
+                                    else:
+                                        formula_read_failed = True
                             nf = fc.number_format
                             if nf and nf != 'General':
                                 number_format = nf
@@ -294,7 +318,7 @@ class XlsxParser(ParserPlugin):
                         formula=formula,
                         data_type=data_type or (cell.data_type if hasattr(cell, 'data_type') else None),
                         number_format=number_format,
-                        metadata=span_metadata,
+                        metadata=cell_metadata,
                     ))
                 rows_added = r_idx + 1
 
@@ -304,6 +328,21 @@ class XlsxParser(ParserPlugin):
                     message=f"Sheet {sheet_number} could not be fully checked for formula expressions.",
                     source=str(path),
                     metadata={"parser": self.name, "sheet_number": sheet_number, "warning_maturity": "candidate"},
+                )
+            if data_tables:
+                ctx.warn(
+                    code="W_XLSX_FORMULA_DATA_TABLE",
+                    message=(
+                        f"Sheet {sheet_number} contains Excel data table definitions without "
+                        "formula text. Only cached results, when available, are shown."
+                    ),
+                    source=str(path),
+                    metadata={
+                        "parser": self.name,
+                        "sheet_number": sheet_number,
+                        "data_table_count": data_tables,
+                        "warning_maturity": "candidate",
+                    },
                 )
             if formulas_without_values:
                 ctx.warn(
@@ -370,11 +409,11 @@ class XlsxParser(ParserPlugin):
             populated_row_count = len(populated_rows)
 
             # Check for two-column key-value layout
-            # A key/value entry cannot carry both the expression and its cached value.
+            # A key/value entry cannot carry a formula or its range definition.
             if (
                 not clipped_merges
                 and _is_kv_region(cells, populated_row_count, col_count)
-                and not any(cell.formula for cell in cells)
+                and not any(cell.data_type == "f" for cell in cells)
             ):
                 kv_group = _xlsx_cells_to_kv_group(cells, sheet_name)
                 if kv_group is not None:

@@ -80,18 +80,29 @@ with `table_span_fallback` metadata. The document reports
 
 ## Formula handling (XLSX only)
 
-For XLSX files below the large-file threshold (10 MB), the parser performs
+For XLSX files up to and including the large-file threshold (10 MiB), the parser performs
 a dual load:
 
 1. `data_only=True` — retrieves cached display values.
-2. `data_only=False` — retrieves formula strings.
+2. `data_only=False` — retrieves expressions and special formula definitions.
 
-`TableCell.formula` is populated from the `data_only=False` load when the
-cell's `data_type` is `'f'`. `TableCell.text` always holds the display value
-(cached result if available, formula string as fallback).
+`TableCell.formula` holds the expression when available. The display uses
+the cached value, including zero, or falls back to the expression with
+`W_XLSX_FORMULA_NO_VALUE`. The parser does not calculate or verify results.
+`W_XLSX_FORMULA_UNAVAILABLE` reports incomplete expression access.
+
+Array formulas store their expression at the anchor cell. Excel data table
+definitions provide no expression string, so `formula` stays null and
+`W_XLSX_FORMULA_DATA_TABLE` counts the visible definitions per sheet.
+Both kinds preserve `formula_kind` (`array` or `dataTable`) and the source
+`formula_range` in the anchor's metadata. The parser does not expand the
+range or copy the formula into other cells.
 
 For files above the threshold (`read_only=True` mode) and for XLS files,
 formulas are not extracted and `span_detection` is `"unsupported"`.
+Streaming XLSX emits one `W_XLSX_STREAMING_LIMIT` notice per workbook.
+It describes a mode limitation even when the workbook contains no formulas.
+An empty display in this mode can mean a missing cached result.
 
 ## Known limitations
 
