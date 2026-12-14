@@ -167,8 +167,6 @@ class JsonlParser(ParserPlugin):
         # If every non-empty record failed strict parse, treat the file as
         # plain-text-per-line AND emit W_PARSE_FALLBACK so the fallback is
         # visible (Phase 1: detection only, penalty=0; see #41-A).
-        # Partial failures (some records parse, some do not) are covered by a
-        # future W_PARSE_PARTIAL signal and are intentionally NOT flagged here.
         all_plain = len(parsed_lines) == 0 and plain_lines
         if all_plain:
             parsed_lines = plain_lines
@@ -192,6 +190,26 @@ class JsonlParser(ParserPlugin):
                         else "unknown"
                     ),
                     "record_total": len(plain_lines),
+                    "failed_record_count": json_errors,
+                    "warning_maturity": "candidate",
+                },
+            )
+
+        elif json_errors:
+            total = len(parsed_lines) + json_errors
+            ctx.warn(
+                code="W_PARSE_PARTIAL",
+                message=(
+                    f"Skipped {json_errors} of {total} non-empty JSON Lines records "
+                    f"that failed to parse. First failure at file line {first_failure_line}."
+                ),
+                source=str(path),
+                metadata={
+                    "parser": self.name,
+                    "source_format": "ndjson" if path.suffix.lower() == ".ndjson" else "jsonl",
+                    "exception_class": first_failure_class,
+                    "error_location": f"file line {first_failure_line}",
+                    "record_total": total,
                     "failed_record_count": json_errors,
                     "warning_maturity": "candidate",
                 },
