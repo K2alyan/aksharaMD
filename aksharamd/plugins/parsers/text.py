@@ -89,7 +89,7 @@ class TextParser(ParserPlugin):
             headings = [
                 para.splitlines()[0].strip()
                 for para in paragraphs
-                if _is_prose_heading(para)
+                if para and _is_prose_heading(para)
             ]
             if headings:
                 toc = "\n".join(f"- {h}" for h in headings[:60])
@@ -115,7 +115,22 @@ class TextParser(ParserPlugin):
             idx += 1
             cumulative += len(para)
 
-        if truncated_at is not None:
+        if truncated_at is not None and cumulative == 0:
+            # A structure summary alone is not a prose preview. Retain a
+            # prefix only when no complete body paragraph fits.
+            first = paragraphs[truncated_at].strip()
+            blocks.append(Block(type=BlockType.PARAGRAPH, content=first[:_MAX_CONTENT_CHARS], index=idx))
+            idx += 1
+            omitted = sum(bool(paragraphs[j].strip()) for j in range(truncated_at + 1, len(paragraphs)))
+            blocks.append(Block(
+                type=BlockType.METADATA,
+                content=(
+                    f"[Truncated: first paragraph clipped at {_MAX_CONTENT_CHARS:,} of "
+                    f"{len(first):,} characters. Whole paragraphs omitted: {omitted:,}.]"
+                ),
+                index=idx,
+            ))
+        elif truncated_at is not None:
             remaining = len(paragraphs) - truncated_at
             pct = 100 * cumulative // total_chars if total_chars else 0
             blocks.append(Block(
