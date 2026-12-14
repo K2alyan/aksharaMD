@@ -192,6 +192,7 @@ class XlsxParser(ParserPlugin):
             col_count = 0
             rows_added = 0
             clipped_merges = 0
+            clipped_cells = 0
 
             # Normal worksheets materialize missing cells through max_row.
             # Capture dimensions before iteration so the cap cannot grow the sheet.
@@ -205,10 +206,29 @@ class XlsxParser(ParserPlugin):
                 # Streaming dimensions are producer hints. Probe the bounded
                 # window once so a stale narrow dimension cannot erase cells.
                 window = list(ws.iter_rows(max_row=row_limit, max_col=_MAX_COLS))
-                observed = max(
-                    (i for row in window for i, cell in enumerate(row, 1) if cell.value is not None),
-                    default=0,
-                )
+                observed = 0
+                last_value_row = 0
+                for number, values in enumerate(window, 1):
+                    for column, item in enumerate(values, 1):
+                        if item.value is not None:
+                            observed = max(observed, column)
+                            last_value_row = number
+                missing = worksheet_rows is None or worksheet_columns is None
+                if missing or last_value_row > (worksheet_rows or 0) or observed > (worksheet_columns or 0):
+                    ctx.warn(
+                        code="W_XLSX_DIMENSION_UNCERTAIN",
+                        message=(
+                            f"Sheet {sheet_number} has missing or understated dimensions. "
+                            "The preview cannot establish the full sheet extent."
+                        ),
+                        source=str(path),
+                        metadata={
+                            "parser": self.name,
+                            "sheet_number": sheet_number,
+                            "reason": "missing" if missing else "understated",
+                            "warning_maturity": "candidate",
+                        },
+                    )
                 width = max(col_limit or 0, observed)
                 preview_rows = (row[:width] for row in window)
             else:
@@ -253,6 +273,8 @@ class XlsxParser(ParserPlugin):
 
                     if raw_val is not None:
                         display = _trunc(str(raw_val))
+                        if len(display) > _CELL_TEXT_MAX:
+                            clipped_cells += 1
                     elif formula:
                         display = formula
                     else:
@@ -272,6 +294,23 @@ class XlsxParser(ParserPlugin):
                         metadata=span_metadata,
                     ))
                 rows_added = r_idx + 1
+
+            if clipped_cells:
+                ctx.warn(
+                    code="W_XLSX_CELL_LIMIT",
+                    message=(
+                        f"Sheet {sheet_number} clipped {clipped_cells} cell displays "
+                        f"at {_CELL_TEXT_MAX} characters in the preview."
+                    ),
+                    source=str(path),
+                    metadata={
+                        "parser": self.name,
+                        "sheet_number": sheet_number,
+                        "clipped_cell_count": clipped_cells,
+                        "character_limit": _CELL_TEXT_MAX,
+                        "warning_maturity": "candidate",
+                    },
+                )
 
             # Report extents before key-value conversion can exit the sheet early.
             limits: dict[str, int] = {}
@@ -455,23 +494,31 @@ class CsvParser(ParserPlugin):
         try:
             text = raw.decode(enc, errors="replace")
             reader = _csv.reader(io.StringIO(text), delimiter=delimiter)
-            all_rows = [row for row in reader if any(c.strip() for c in row)]
+            preview: list[list[str]] = []
+            omitted = 0
+            for record in reader:
+                if not any(c.strip() for c in record):
+                    continue
+                if len(preview) < _MAX_ROWS_PER_SHEET + 1:
+                    preview.append(record)
+                else:
+                    omitted += 1
         except Exception as e:
             ctx.error("CSV_PARSE_ERROR", str(e))
             return ctx
 
-        if not all_rows:
+        if not preview:
             ctx.document = Document(source=str(path), file_type=ext, title=path.stem, blocks=[]).compute_id()
             return ctx
 
-        nrows = min(len(all_rows), _MAX_ROWS_PER_SHEET + 1)
-        ncols = min(max(len(r) for r in all_rows[:nrows]), _MAX_COLS)
+        nrows = len(preview)
+        ncols = min(max(len(r) for r in preview), _MAX_COLS)
 
         cells: list[TableCell] = []
         affected_rows = 0
         omitted_fields = 0
         clipped_cells = 0
-        for r_idx, row in enumerate(all_rows[:nrows]):
+        for r_idx, row in enumerate(preview):
             if len(row) > ncols:
                 affected_rows += 1
                 omitted_fields += len(row) - ncols
@@ -517,7 +564,19 @@ class CsvParser(ParserPlugin):
                 },
             )
 
-        omitted = len(all_rows) - nrows
+        if omitted:
+            ctx.warn(
+                code="W_CSV_ROW_LIMIT",
+                message=f"Delimited preview omitted {omitted} nonblank records after the first {nrows}.",
+                source=str(path),
+                metadata={
+                    "parser": self.name,
+                    "row_limit": nrows,
+                    "omitted_row_count": omitted,
+                    "warning_maturity": "candidate",
+                },
+            )
+
         method = ExtractionMethod.TSV_NATIVE if ext == "tsv" else ExtractionMethod.CSV_NATIVE
 
         table = TableData(
@@ -533,7 +592,7 @@ class CsvParser(ParserPlugin):
 
         blocks: list[Block] = [
             Block(type=BlockType.METADATA,
-                  content=f"File: {path.name} | Columns: {ncols} | Rows: {len(all_rows)-1}",
+                  content=f"File: {path.name} | Columns: {ncols} | Rows: {nrows + omitted - 1}",
                   index=0),
             Block.from_table(table, index=1),
         ]
@@ -548,7 +607,7 @@ class CsvParser(ParserPlugin):
             title=path.stem,
             pages=1,
             blocks=blocks,
-            metadata={"columns": ncols, "rows": len(all_rows) - 1},
+            metadata={"columns": ncols, "rows": nrows + omitted - 1},
         ).compute_id()
         return ctx
 
