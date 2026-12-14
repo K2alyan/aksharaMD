@@ -2,11 +2,12 @@ from __future__ import annotations
 
 import base64 as _b64
 import re
+from collections.abc import Iterator
 from pathlib import Path
 from typing import TYPE_CHECKING
 
 import chardet
-from bs4 import BeautifulSoup, NavigableString, Tag
+from bs4 import BeautifulSoup, Comment, NavigableString, Tag
 
 from ...context import CompilationContext
 from ...models.asset import Asset
@@ -88,26 +89,23 @@ def _read_file(path: Path) -> str:
 
 def _html_table_to_tabledata(table: Tag, page: int | None = None) -> TableData | None:
     """Parse an HTML <table> into TableData with rowspan/colspan normalization."""
-    # Collect rows in document order: thead rows, then tbody rows, then tfoot rows
-    all_trs: list[Tag] = []
-    thead_row_count = 0
-
-    thead = table.find('thead')
-    tbody = table.find('tbody')
-    tfoot = table.find('tfoot')
-
-    if thead and isinstance(thead, Tag):
-        thead_trs = [tr for tr in thead.find_all('tr') if isinstance(tr, Tag)]
-        thead_row_count = len(thead_trs)
-        all_trs.extend(thead_trs)
-    if tbody and isinstance(tbody, Tag):
-        all_trs.extend(tr for tr in tbody.find_all('tr') if isinstance(tr, Tag))
-    if tfoot and isinstance(tfoot, Tag):
-        all_trs.extend(tr for tr in tfoot.find_all('tr') if isinstance(tr, Tag))
-
-    # Fallback: direct tr children if no sections
-    if not all_trs:
-        all_trs = [tr for tr in table.find_all('tr') if isinstance(tr, Tag)]
+    # Only direct rows belong to this grid. Nested tables contribute text
+    # inside their parent cell, never additional rows or headers.
+    headers: list[Tag] = []
+    body: list[Tag] = []
+    footers: list[Tag] = []
+    sections = {"thead": headers, "tbody": body, "tfoot": footers}
+    for child in table.children:
+        if not isinstance(child, Tag):
+            continue
+        if child.name == "tr":
+            body.append(child)
+        elif child.name in sections:
+            sections[child.name].extend(
+                row for row in child.find_all("tr", recursive=False) if isinstance(row, Tag)
+            )
+    thead_row_count = len(headers)
+    all_trs = headers + body + footers
 
     if not all_trs:
         return None
@@ -208,6 +206,28 @@ def _list_ordinal(value: object, default: int) -> int:
     return default
 
 
+def _text_and_blocks(element: Tag, block_names: set[str]) -> Iterator[str | Tag]:
+    """Keep adjacent text together on each side of a nested block."""
+    parts: list[str] = []
+    for child in element.children:
+        if isinstance(child, Tag) and child.name in block_names:
+            if parts:
+                yield " ".join(parts)
+                parts.clear()
+            yield child
+            continue
+        if isinstance(child, Tag):
+            text = child.get_text(separator=" ", strip=True)
+        elif isinstance(child, NavigableString) and not isinstance(child, Comment):
+            text = child.strip()
+        else:
+            continue
+        if text:
+            parts.append(text)
+    if parts:
+        yield " ".join(parts)
+
+
 def _list_to_lines(element: Tag, ordered: bool, depth: int = 0) -> list[str]:
     lines = []
     indent = "  " * depth
@@ -221,27 +241,15 @@ def _list_to_lines(element: Tag, ordered: bool, depth: int = 0) -> list[str]:
             continue
         if ordered:
             ordinal = _list_ordinal(li.get("value"), ordinal)
-        # Collect direct text only (skip nested ul/ol content to avoid duplication)
-        direct_parts: list[str] = []
-        for child in li.children:
-            if isinstance(child, NavigableString):
-                t = child.strip()
-                if t:
-                    direct_parts.append(t)
-            elif isinstance(child, Tag) and child.name not in ("ul", "ol"):
-                t = child.get_text(separator=" ", strip=True)
-                if t:
-                    direct_parts.append(t)
-        direct_text = " ".join(direct_parts).strip()
-        if direct_text:
-            prefix = f"{ordinal}." if ordered else "-"
-            lines.append(f"{indent}{prefix} {direct_text}")
+        prefix = f"{ordinal}." if ordered else "-"
+        marker = prefix
+        for part in _text_and_blocks(li, {"ul", "ol"}):
+            if isinstance(part, Tag):
+                lines.extend(_list_to_lines(part, ordered=part.name == "ol", depth=depth + 1))
+            else:
+                lines.append(f"{indent}{marker} {part}")
+                marker = " " * len(prefix)
         ordinal += step  # Even an empty item occupies a position.
-        # Recurse into nested lists
-        for nested in li.find_all(["ul", "ol"], recursive=False):
-            if not isinstance(nested, Tag):
-                continue
-            lines.extend(_list_to_lines(nested, ordered=(nested.name == "ol"), depth=depth + 1))
     return lines
 
 
@@ -270,13 +278,14 @@ def _dl_to_key_value_group(dl_tag: Tag, page: int | None) -> KeyValueGroup | Non
         elif tag == "dd" and current_key is not None:
             value = child.get_text(separator=" ", strip=True)
             # A native definition remains associated with its term regardless of length.
-            if value:
-                entries.append(KeyValueEntry(
-                    key=current_key,
-                    value=value,
-                    page=page,
-                    confidence="extracted",
-                ))
+            if not current_key or not value:
+                return None
+            entries.append(KeyValueEntry(
+                key=current_key,
+                value=value,
+                page=page,
+                confidence="extracted",
+            ))
             current_key = None
 
     if len(entries) < 1:
@@ -319,8 +328,17 @@ def _walk(
     """
     if depth > _MAX_DEPTH:
         return
-    for child in element.children:
+    # Shared and incomplete definitions can mix inline runs and blocks.
+    children = (
+        _text_and_blocks(element, _BLOCK_TAGS - {"span", "label"})
+        if element.name in {"dt", "dd"} else element.children
+    )
+    for child in children:
         if isinstance(child, NavigableString):
+            continue
+        if isinstance(child, str):
+            blocks.append(Block(type=BlockType.PARAGRAPH, content=child, index=idx[0]))
+            idx[0] += 1
             continue
         if not isinstance(child, Tag):
             continue
@@ -490,12 +508,12 @@ def _walk(
         elif tag in _CONTAINER_TAGS or tag not in _STRUCTURAL_TAGS:
             if tag in _INLINE_TAGS:
                 continue
-            if _has_block_children(child):
+            if tag in {"dt", "dd"} or _has_block_children(child):
                 _walk(child, blocks, assets, idx, depth + 1, source_path)
             else:
                 # Leaf container: only text + inline tags — emit full text directly
                 text = child.get_text(separator=" ", strip=True)
-                if text and (len(text) > 15 or tag in {"dt", "dd"}):
+                if text and len(text) > 15:
                     blocks.append(Block(
                         type=BlockType.PARAGRAPH,
                         content=text,
