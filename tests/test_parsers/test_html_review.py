@@ -82,3 +82,29 @@ def test_list_limit_reported_once_without_content(tmp_path):
     assert len(warnings) == ctx.manifest.warning_codes.count("W_HTML_LIST_DEPTH") == 1
     assert "PRIVATE" not in json.dumps(warnings)
     assert (out / "document.md").read_text(encoding="utf-8").count("PRIVATE") == 2
+
+
+def test_grouped_terms_and_deep_values_remain_visible(tmp_path):
+    value = "<div>" * 120 + "23 mg recovery dose" + "</div>" * 120
+    ctx = parse(tmp_path, "<dl><div><dt>A</dt><dt>B</dt><dd>-12 mg</dd></div>"
+                f"<div><dt>C</dt><dd>Before{value}After</dd></div></dl>")
+    assert [b.content for b in ctx.document.blocks] == [
+        "A", "B", "-12 mg", "C", "Before", "23 mg recovery dose", "After",
+    ]
+    assert [i.code for i in ctx.validation.issues] == ["W_HTML_DEFINITION_DEPTH"]
+
+
+@pytest.mark.parametrize("rows", [
+    '<tr><td>First</td><td rowspan="0">27 mg</td></tr><tr><td colspan="2">Last</td></tr>',
+    '<tr><td rowspan="0">First</td><td>27 mg</td></tr>' + "<tr><td>0</td></tr>" * 49
+    + "<tr><td>Last</td></tr>",
+])
+def test_unrepresentable_span_keeps_text_without_guessing_coordinates(tmp_path, rows):
+    ctx = parse(tmp_path, f"<table><tbody>{rows}</tbody></table><p>After</p>")
+    block, tail = ctx.document.blocks
+    assert block.table_data is None
+    assert block.content.startswith("First") and block.content.endswith("Last")
+    assert block.content.count("27 mg") == 1
+    assert tail.content == "After"
+    assert [i.code for i in ctx.validation.issues] == ["W_HTML_TABLE_SPAN"]
+    assert "27 mg" not in ctx.validation.issues[0].message

@@ -69,6 +69,15 @@ strategy within that format:
     pdf.whitespace — (future) whitespace column splitting
     pdf.stitched  — (future) page-break table stitching
 
+## HTML row groups and limits
+
+Native HTML tables use explicit source rows. A row span ends at its row
+group boundary. Zero spans the remaining rows of that group. The parser
+does not invent implied rows. When cells overlap or an effective span
+exceeds 50 rows or columns, the parser retains visible text as a paragraph
+with `table_span_fallback` metadata. The document reports
+`W_HTML_TABLE_SPAN`. The fallback has no grid or inferred cell relationships.
+
 ## Formula handling (XLSX only)
 
 For XLSX files below the large-file threshold (10 MB), the parser performs

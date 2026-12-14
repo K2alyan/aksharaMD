@@ -87,6 +87,10 @@ def _read_file(path: Path) -> str:
     return raw.decode(enc, errors="replace")
 
 
+class _UnsupportedSpan(ValueError):
+    """A bounded, non-overlapping grid cannot represent the source cells."""
+
+
 def _html_table_to_tabledata(table: Tag, page: int | None = None) -> TableData | None:
     """Parse an HTML <table> into TableData with rowspan/colspan normalization."""
     # Only direct rows belong to this grid. Nested tables contribute text
@@ -143,10 +147,10 @@ def _html_table_to_tabledata(table: Tag, page: int | None = None) -> TableData |
                 rowspan = int(rowspan_attr) if isinstance(rowspan_attr, str) else 1
             except (ValueError, TypeError):
                 rowspan = 1
-            # Cap spans to prevent runaway
-            colspan = min(colspan, 50)
             # HTML rowspan=0 extends through the rest of the current group.
-            rowspan = min(max(1, rowspan or remaining), remaining, 50)
+            rowspan = min(max(1, rowspan or remaining), remaining)
+            if colspan > 50 or rowspan > 50:
+                raise _UnsupportedSpan
 
             cell_text = cell_tag.get_text(separator=' ', strip=True)
             is_th = cell_tag.name == 'th'
@@ -155,6 +159,8 @@ def _html_table_to_tabledata(table: Tag, page: int | None = None) -> TableData |
             for r in range(r_idx, r_idx + rowspan):
                 for c in range(c_idx, c_idx + colspan):
                     if (r, c) != (r_idx, c_idx):
+                        if (r, c) in grid_occupied:
+                            raise _UnsupportedSpan
                         grid_occupied[(r, c)] = True
 
             max_col = max(max_col, c_idx + colspan)
@@ -346,7 +352,7 @@ _INLINE_TAGS = {
 }
 
 # All tags that carry block-level structure (used for leaf-container detection)
-_BLOCK_TAGS = _STRUCTURAL_TAGS | _CONTAINER_TAGS
+_BLOCK_TAGS = _STRUCTURAL_TAGS | _CONTAINER_TAGS | {"dt", "dd"}
 
 
 def _has_block_children(el: Tag) -> bool:
@@ -369,6 +375,14 @@ def _walk(
     Container tags (div, section, article, …) are transparent: we recurse through them.
     """
     if depth > _MAX_DEPTH:
+        if in_definition:
+            text = element.get_text(separator=" ", strip=True)
+            if text:
+                blocks.append(Block(
+                    type=BlockType.PARAGRAPH, content=text, index=idx[0],
+                    metadata={"definition_depth_limited": True},
+                ))
+                idx[0] += 1
         return
     # Shared and incomplete definitions can mix inline runs and blocks.
     children = (
@@ -447,7 +461,16 @@ def _walk(
 
         # ── Tables ─────────────────────────────────────────────────────────────
         elif tag == "table":
-            table_data = _html_table_to_tabledata(child)
+            try:
+                table_data = _html_table_to_tabledata(child)
+            except _UnsupportedSpan:
+                # No synthetic cell coordinates for conflicting source geometry.
+                blocks.append(Block(
+                    type=BlockType.PARAGRAPH, content=child.get_text(separator=" ", strip=True),
+                    index=idx[0], metadata={"table_span_fallback": True},
+                ))
+                idx[0] += 1
+                continue
             if table_data is not None:
                 blocks.append(Block.from_table(table_data, index=idx[0]))
                 idx[0] += 1
@@ -595,6 +618,21 @@ class HTMLParser(ParserPlugin):
         _body = soup.find("body") or soup
         body: Tag = _body if isinstance(_body, Tag) else soup
         _walk(body, blocks, assets, idx, source_path=path)
+        if any(b.metadata.get("table_span_fallback") for b in blocks):
+            ctx.warn(
+                code="W_HTML_TABLE_SPAN",
+                message="A table had overlapping spans or spans exceeding 50 rows or columns. "
+                        "Only text was retained. Cell relationships are unavailable.",
+                source=str(path),
+                metadata={"parser": self.name, "warning_maturity": "candidate"},
+            )
+        if any(b.metadata.get("definition_depth_limited") for b in blocks):
+            ctx.warn(
+                code="W_HTML_DEFINITION_DEPTH",
+                message="Deeply nested definition content was reduced to text. Inner structure may be lost.",
+                source=str(path),
+                metadata={"parser": self.name, "warning_maturity": "candidate"},
+            )
         if any(b.metadata.get("list_depth_limited") for b in blocks):
             ctx.warn(
                 code="W_HTML_LIST_DEPTH",
