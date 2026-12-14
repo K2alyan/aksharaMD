@@ -7,7 +7,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 import chardet
-from bs4 import BeautifulSoup, Comment, NavigableString, Tag
+from bs4 import BeautifulSoup, CData, Comment, NavigableString, Tag
 
 from ...context import CompilationContext
 from ...models.asset import Asset
@@ -228,6 +228,28 @@ def _text_and_blocks(element: Tag, block_names: set[str]) -> Iterator[str | Tag]
         yield " ".join(parts)
 
 
+def _list_parts(item: Tag) -> Iterator[str | Tag]:
+    """Walk through wrappers, leaving each nested list to its own renderer."""
+    pending = list(reversed(item.contents))
+    words: list[str] = []
+    while pending:
+        child = pending.pop()
+        if isinstance(child, Tag):
+            if child.name in {"ul", "ol"} and child.find("li", recursive=False):
+                if words:
+                    yield " ".join(words)
+                    words.clear()
+                yield child
+            elif child.name not in {"template", "script", "style"}:
+                pending.extend(reversed(child.contents))
+        elif isinstance(child, NavigableString) and type(child) in (NavigableString, CData):
+            # Match BeautifulSoup's visible strings, excluding comments and markup.
+            if text := child.strip():
+                words.append(text)
+    if words:
+        yield " ".join(words)
+
+
 def _list_to_lines(element: Tag, ordered: bool, depth: int = 0) -> list[str]:
     lines = []
     indent = "  " * depth
@@ -243,9 +265,13 @@ def _list_to_lines(element: Tag, ordered: bool, depth: int = 0) -> list[str]:
             ordinal = _list_ordinal(li.get("value"), ordinal)
         prefix = f"{ordinal}." if ordered else "-"
         marker = prefix
-        for part in _text_and_blocks(li, {"ul", "ol"}):
+        for part in _list_parts(li):
             if isinstance(part, Tag):
-                lines.extend(_list_to_lines(part, ordered=part.name == "ol", depth=depth + 1))
+                nested = _list_to_lines(part, ordered=part.name == "ol", depth=depth + 1)
+                if nested and marker == prefix:
+                    lines.append(f"{indent}{prefix}")
+                    marker = " " * len(prefix)
+                lines.extend(nested)
             else:
                 lines.append(f"{indent}{marker} {part}")
                 marker = " " * len(prefix)
