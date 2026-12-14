@@ -126,6 +126,9 @@ def _xlsx_cells_to_kv_group(cells: list, sheet_name: str) -> KeyValueGroup | Non
         row = row_map[r]
         key = row.get(0, "").strip()
         value = row.get(1, "").strip()
+        if value and not key:
+            # Retain the table and source coordinates instead of dropping an unlabelled value.
+            return None
         if key:
             entries.append(KeyValueEntry(
                 key=key,
