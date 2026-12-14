@@ -13,6 +13,7 @@ from ..registry import register_parser
 
 # Budget for large prose files — keeps output under ~12k tokens for full novels
 _MAX_CONTENT_CHARS = 50_000
+_MAX_STRUCTURE_HEADINGS = 60
 
 # Heading patterns common in plain-text books (Gutenberg, etc.)
 _CHAPTER_RE = re.compile(
@@ -64,7 +65,8 @@ class TextParser(ParserPlugin):
             ctx.document = doc
             return ctx
 
-        paragraphs = re.split(r"\n{2,}", text.strip())
+        # Count the same nonblank paragraphs that can be emitted.
+        paragraphs = [p for part in re.split(r"\n{2,}", text.strip()) if (p := part.strip())]
         total_chars = len(text)
         large_file = total_chars > _MAX_CONTENT_CHARS
 
@@ -89,13 +91,16 @@ class TextParser(ParserPlugin):
             headings = [
                 para.splitlines()[0].strip()
                 for para in paragraphs
-                if para and _is_prose_heading(para)
+                if _is_prose_heading(para)
             ]
             if headings:
-                toc = "\n".join(f"- {h}" for h in headings[:60])
+                toc = "\n".join(f"- {h}" for h in headings[:_MAX_STRUCTURE_HEADINGS])
+                label = f"{len(headings)} sections"
+                if len(headings) > _MAX_STRUCTURE_HEADINGS:
+                    label = f"first {_MAX_STRUCTURE_HEADINGS} of {len(headings)} sections"
                 blocks.append(Block(
                     type=BlockType.PARAGRAPH,
-                    content=f"**Structure ({len(headings)} sections)**\n{toc}",
+                    content=f"**Structure ({label})**\n{toc}",
                     index=idx,
                 ))
                 idx += 1
@@ -105,9 +110,6 @@ class TextParser(ParserPlugin):
         truncated_at: int | None = None
 
         for i, para in enumerate(paragraphs):
-            para = para.strip()
-            if not para:
-                continue
             if large_file and cumulative + len(para) > _MAX_CONTENT_CHARS:
                 truncated_at = i
                 break
@@ -118,10 +120,10 @@ class TextParser(ParserPlugin):
         if truncated_at is not None and cumulative == 0:
             # A structure summary alone is not a prose preview. Retain a
             # prefix only when no complete body paragraph fits.
-            first = paragraphs[truncated_at].strip()
+            first = paragraphs[truncated_at]
             blocks.append(Block(type=BlockType.PARAGRAPH, content=first[:_MAX_CONTENT_CHARS], index=idx))
             idx += 1
-            omitted = sum(bool(paragraphs[j].strip()) for j in range(truncated_at + 1, len(paragraphs)))
+            omitted = len(paragraphs) - truncated_at - 1
             blocks.append(Block(
                 type=BlockType.METADATA,
                 content=(
@@ -131,17 +133,35 @@ class TextParser(ParserPlugin):
                 index=idx,
             ))
         elif truncated_at is not None:
-            remaining = len(paragraphs) - truncated_at
+            omitted = len(paragraphs) - truncated_at
             pct = 100 * cumulative // total_chars if total_chars else 0
             blocks.append(Block(
                 type=BlockType.METADATA,
                 content=(
                     f"[Truncated: {cumulative:,} of {total_chars:,} chars shown ({pct}%)."
-                    f" {remaining} paragraphs omitted."
-                    f" Full document: ~{len(text.split()):,} words.]"
+                    f" {omitted} paragraphs omitted."
+                    f" Full document: ~{word_count:,} words.]"
                 ),
                 index=idx,
             ))
+
+        if truncated_at is not None:
+            ctx.warn(
+                code="W_TEXT_PREVIEW_LIMIT",
+                message=(
+                    f"The full text exceeds the {_MAX_CONTENT_CHARS:,}-character preview budget. "
+                    f"{omitted:,} whole paragraphs omitted. "
+                    + ("The first paragraph was clipped." if cumulative == 0 else "Only whole paragraphs are shown.")
+                ),
+                source=str(path),
+                metadata={
+                    "parser": self.name,
+                    "character_limit": _MAX_CONTENT_CHARS,
+                    "first_paragraph_clipped": cumulative == 0,
+                    "omitted_paragraphs": omitted,
+                    "warning_maturity": "candidate",
+                },
+            )
 
         doc = Document(
             source=str(path),
