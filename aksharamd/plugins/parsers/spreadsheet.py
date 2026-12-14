@@ -201,7 +201,19 @@ class XlsxParser(ParserPlugin):
             if not read_only and worksheet_rows is not None:
                 row_limit = min(row_limit, worksheet_rows)
             col_limit = min(worksheet_columns, _MAX_COLS) if worksheet_columns else None
-            for r_idx, row in enumerate(ws.iter_rows(max_row=row_limit, max_col=col_limit)):
+            if read_only:
+                # Streaming dimensions are producer hints. Probe the bounded
+                # window once so a stale narrow dimension cannot erase cells.
+                window = list(ws.iter_rows(max_row=row_limit, max_col=_MAX_COLS))
+                observed = max(
+                    (i for row in window for i, cell in enumerate(row, 1) if cell.value is not None),
+                    default=0,
+                )
+                width = max(col_limit or 0, observed)
+                preview_rows = (row[:width] for row in window)
+            else:
+                preview_rows = ws.iter_rows(max_row=row_limit, max_col=col_limit)
+            for r_idx, row in enumerate(preview_rows):
                 for c_idx, cell in enumerate(row):
                     if c_idx >= _MAX_COLS:
                         break
