@@ -203,6 +203,19 @@ The cap is softer than the candidate-tier warnings (84 rather than 69) because t
 
 **Action:** Inspect the flagged pages. If a real table was missed, the source PDF likely needs a different table extraction strategy (or a layout-aware backend such as `[vision]`).
 
+### `W_PARSE_PARTIAL`
+
+**Maturity:** candidate | **Current penalty:** 0
+
+For `.jsonl` and `.ndjson`, this warning means at least one record parsed and
+at least one failed. The parser skips failed records. Check `validation.json`
+for the number skipped (`failed_record_count`), the number of non-empty records
+(`record_total`) and the first failure's one-based file line (`error_location`).
+Blank lines count toward the location only. The warning excludes record text.
+
+Review the source before ingestion even if readiness is HIGH. The existing
+output is a sample and a successful parse does not establish completeness.
+
 ### `W_PARSE_FALLBACK`
 
 **Maturity:** candidate  |  **Current penalty:** 0 (informational; scoring effect deferred to a future release — see GitHub issue `#41-B`)
@@ -212,7 +225,7 @@ Emitted when a format-specific parser attempted a strict parse, failed, and the 
 Currently fires for:
 
 - `.json` — when `json.loads()` raises `JSONDecodeError` on the whole file. The document is emitted as a single fenced `json` code block containing the raw text.
-- `.jsonl` / `.ndjson` — when **every** non-empty record fails strict parse. The document is emitted as one paragraph per non-empty line. Partial failures (some records parse, some do not) are covered by a future `W_PARSE_PARTIAL` signal and are intentionally NOT flagged here.
+- `.jsonl` / `.ndjson` — when **every** non-empty record fails strict parse. The parser preserves up to 50 non-empty lines as paragraphs. Mixed results emit `W_PARSE_PARTIAL` instead.
 
 Metadata (attached to the `ValidationIssue`):
 
