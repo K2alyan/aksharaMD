@@ -22,6 +22,7 @@ from ..registry import register_parser
 
 _MAX_JSON_CHARS = 40_000   # cap raw JSON shown as code block
 _MAX_FEED_ITEMS = 50
+_MAX_FEED_SUMMARY_CHARS = 2_000
 
 
 # ── JSON / JSONL ──────────────────────────────────────────────────────────────
@@ -497,6 +498,8 @@ class FeedParser(ParserPlugin):
                     "warning_maturity": "candidate",
                 },
             )
+        clipped_summaries = 0
+        omitted_characters = 0
         for entry in feed.entries[:_MAX_FEED_ITEMS]:
             entry_title   = entry.get("title", "").strip()
             entry_summary = (entry.get("summary") or entry.get("content", [{}])[0].get("value", "")).strip()
@@ -514,8 +517,30 @@ class FeedParser(ParserPlugin):
                 from bs4 import BeautifulSoup
                 clean = BeautifulSoup(entry_summary, "html.parser").get_text(separator=" ", strip=True)
                 if clean:
-                    blocks.append(Block(type=BlockType.PARAGRAPH, content=clean[:2000], index=idx))
+                    if len(clean) > _MAX_FEED_SUMMARY_CHARS:
+                        clipped_summaries += 1
+                        omitted_characters += len(clean) - _MAX_FEED_SUMMARY_CHARS
+                    blocks.append(Block(
+                        type=BlockType.PARAGRAPH, content=clean[:_MAX_FEED_SUMMARY_CHARS], index=idx,
+                    ))
                     idx += 1
+
+        if clipped_summaries:
+            ctx.warn(
+                code="W_FEED_SUMMARY_LIMIT",
+                message=(
+                    f"Feed preview clipped {clipped_summaries} cleaned summaries at "
+                    f"{_MAX_FEED_SUMMARY_CHARS} characters each, omitting {omitted_characters} characters."
+                ),
+                source=str(path),
+                metadata={
+                    "parser": self.name,
+                    "character_limit": _MAX_FEED_SUMMARY_CHARS,
+                    "clipped_summary_count": clipped_summaries,
+                    "omitted_character_count": omitted_characters,
+                    "warning_maturity": "candidate",
+                },
+            )
 
         ctx.document = Document(
             source=str(path), file_type=ext,
