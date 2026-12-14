@@ -240,6 +240,11 @@ class SemanticChunker(ChunkerPlugin):
                     current_tokens += block_tokens
 
         flush(current_blocks, current_heading)
+        # Report the final rendered size, including overlap and table headers.
+        # Preserve whole blocks, provenance, and any row-specific diagnostics.
+        for chunk in chunks:
+            if chunk.token_count > self.max_tokens:
+                chunk.metadata.update(over_budget=True, budget_tokens=self.max_tokens)
         ctx.chunks = chunks
         return ctx
 
