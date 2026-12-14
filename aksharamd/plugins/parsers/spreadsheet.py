@@ -187,7 +187,15 @@ class XlsxParser(ParserPlugin):
             col_count = 0
             rows_added = 0
 
-            for r_idx, row in enumerate(ws.iter_rows(max_row=_MAX_ROWS_PER_SHEET + 1)):
+            # Normal worksheets materialize missing cells through max_row.
+            # Capture dimensions before iteration so the cap cannot grow the sheet.
+            worksheet_rows = ws.max_row
+            worksheet_columns = ws.max_column
+            row_limit = _MAX_ROWS_PER_SHEET + 1
+            if not read_only and worksheet_rows is not None:
+                row_limit = min(row_limit, worksheet_rows)
+            col_limit = min(worksheet_columns, _MAX_COLS) if worksheet_columns else None
+            for r_idx, row in enumerate(ws.iter_rows(max_row=row_limit, max_col=col_limit)):
                 for c_idx, cell in enumerate(row):
                     if c_idx >= _MAX_COLS:
                         break
@@ -261,7 +269,7 @@ class XlsxParser(ParserPlugin):
                     continue  # skip the normal table-block emission for this sheet
 
             # Omitted row count from worksheet metadata
-            actual_max = getattr(ws, 'max_row', None) or rows_added
+            actual_max = worksheet_rows or rows_added
             omitted = max(0, actual_max - rows_added)
 
             table = TableData(
