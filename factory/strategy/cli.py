@@ -30,6 +30,7 @@ HELP = """Write a private thought to save locally, or use:
  /revise TEXT      re-evaluate a revised position with fresh reviews
  /delegate [TEXT]  preview local work packages with read-only GitHub matching
  /work [PLAN]      show handoffs or record PLAN PACKAGE ACTION [receipt]
+ /ops [PLAN]       local delivery metrics, holds and review findings
  /resume           continue the current brief after confirmation
  /report           show findings, open questions and remaining budget
  /history          all revisions and previous findings
@@ -91,6 +92,10 @@ def console(store: Store, read=input, write=print) -> None:
                     from .delegation import progress
 
                     write(progress(store.history()))
+            elif cmd == "/ops":
+                from .operations import overview
+
+                write(overview(store.history(), text))
             elif cmd in ("/delegate", "/work"):
                 from .delegation import command
 
@@ -137,13 +142,17 @@ def console(store: Store, read=input, write=print) -> None:
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("mode", nargs="?", default="resume", choices=("resume", "status", "history"))
+    parser.add_argument("mode", nargs="?", default="resume", choices=("resume", "status", "history", "ops"))
     args = parser.parse_args()
     try:
         store = open_store(Path.home())
         if args.mode == "resume":
             require(sys.stdin.isatty(), "Use a supervised interactive terminal")
             console(store)
+        elif args.mode == "ops":
+            from .operations import overview
+
+            print(overview(store.history()))
         else:
             print(report(store, args.mode == "history"))
     except (Blocked, OSError, ValueError, sqlite3.Error) as exc:
