@@ -412,14 +412,19 @@ class CsvParser(ParserPlugin):
         cells: list[TableCell] = []
         affected_rows = 0
         omitted_fields = 0
+        clipped_cells = 0
         for r_idx, row in enumerate(all_rows[:nrows]):
             if len(row) > ncols:
                 affected_rows += 1
                 omitted_fields += len(row) - ncols
             for c_idx in range(ncols):
                 val = row[c_idx] if c_idx < len(row) else ""
+                display = _trunc(val)
+                # Only clipped values carry an extra character beyond the limit (the ellipsis).
+                if len(display) > _CELL_TEXT_MAX:
+                    clipped_cells += 1
                 cells.append(TableCell(
-                    text=_trunc(val),
+                    text=display,
                     row=r_idx,
                     column=c_idx,
                 ))
@@ -437,6 +442,19 @@ class CsvParser(ParserPlugin):
                     "column_limit": _MAX_COLS,
                     "affected_row_count": affected_rows,
                     "omitted_field_count": omitted_fields,
+                    "warning_maturity": "candidate",
+                },
+            )
+
+        if clipped_cells:
+            ctx.warn(
+                code="W_CSV_CELL_LIMIT",
+                message=f"Delimited preview clipped {clipped_cells} cell values at {_CELL_TEXT_MAX} characters.",
+                source=str(path),
+                metadata={
+                    "parser": self.name,
+                    "character_limit": _CELL_TEXT_MAX,
+                    "clipped_cell_count": clipped_cells,
                     "warning_maturity": "candidate",
                 },
             )

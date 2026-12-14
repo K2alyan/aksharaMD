@@ -283,6 +283,12 @@ past column 20 (`column_limit`) in preview rows, including the header.
 `affected_row_count` counts rows wider than the limit. `omitted_field_count`
 includes explicitly empty fields and excludes rows outside the preview.
 
+**CSV and TSV cell clipping.** `W_CSV_CELL_LIMIT` reports the number of
+preview cells (`clipped_cell_count`) whose normalized text exceeded 80
+characters (`character_limit`) before the ellipsis was added. The count
+includes header cells and excludes omitted rows and fields. Both delimited
+preview warnings carry no readiness penalty.
+
 **Metadata privacy invariant.** Warnings that describe extraction fallbacks or omissions (currently `W_PARSE_FALLBACK`, `W_PARSE_PARTIAL`, `W_PREVIEW_LIMIT`, `W_PDF_ATTACHMENT_IGNORED`) carry structured metadata about *what* happened — parser name, source format, exception class, safe line/column location, or omission counts — and deliberately exclude the raw text of the malformed input, the failing snippet, the exception message string, and any attachment filenames or bytes, because those can carry source content that a caller may consider sensitive. Regression tests in `tests/test_parsers/test_parse_fallback.py`, `tests/test_parsers/test_jsonl_partial.py` and `tests/test_plugins/test_pdf_attachment_warning.py` lock the invariant in.
 
 ### PDF-specific document metadata
