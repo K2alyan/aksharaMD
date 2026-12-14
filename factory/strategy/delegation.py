@@ -229,7 +229,7 @@ def progress(history: list[dict], key: str = "") -> str:
     return "\n".join(lines)
 
 
-def record(store: Store, text: str, refresh: Callable) -> str:
+def record(store: Store, text: str, refresh: Callable, *, supervised: bool = False) -> str:
     """Record operator attestations. A receipt is a reference, never verified execution authority."""
     fields = checked(text, 400).split(maxsplit=3)
     require(len(fields) >= 3, "Use /work PLAN PACKAGE ACTION [evidence reference]")
@@ -238,6 +238,8 @@ def record(store: Store, text: str, refresh: Callable) -> str:
     history = store.history()
     board, tasks = inspect_work(history, key)
     require(code in tasks, "Unknown package")
+    managed = any(e["kind"] == "ops_scope" and e["key"] == key and code in e["codes"] for e in history)
+    require(managed == supervised or action == "block", "Use the responsible supervisor for this assignment")
     task = tasks[code]
     state, receipts = task["state"], task["receipts"]
     require(action not in receipts, "Already recorded")
@@ -317,11 +319,16 @@ def record(store: Store, text: str, refresh: Callable) -> str:
     return f"{key} {code} | {target} | {GATE}"
 
 
+def live_proposal(store: Store, objective: str) -> dict:
+    """Share read-only issue discovery and the same ledger with supervised coordination."""
+    from factory.__main__ import state_directory
+
+    return propose(store, objective, GitHub(ROOT), Ledger(state_directory()))
+
+
 def command(store: Store, cmd: str, text: str, read: Callable, write: Callable) -> None:
     def refresh(objective):
-        from factory.__main__ import state_directory
-
-        return propose(store, objective, GitHub(ROOT), Ledger(state_directory()))
+        return live_proposal(store, objective)
 
     if cmd == "/delegate":
         if not text:
