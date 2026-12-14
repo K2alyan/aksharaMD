@@ -203,6 +203,13 @@ The cap is softer than the candidate-tier warnings (84 rather than 69) because t
 
 **Action:** Inspect the flagged pages. If a real table was missed, the source PDF likely needs a different table extraction strategy (or a layout-aware backend such as `[vision]`).
 
+### `W_PREVIEW_LIMIT`
+
+This candidate warning carries no readiness penalty. It identifies a limit
+on the JSON or JSON Lines preview. Check the original before using a value
+outside the preview or treating a record count as coverage. HIGH readiness
+does not establish completeness.
+
 ### `W_PARSE_PARTIAL`
 
 **Maturity:** candidate | **Current penalty:** 0

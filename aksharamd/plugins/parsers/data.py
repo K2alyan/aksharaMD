@@ -22,6 +22,7 @@ from ..registry import register_parser
 
 _MAX_JSON_CHARS = 40_000   # cap raw JSON shown as code block
 _MAX_FEED_ITEMS = 50
+_MAX_FEED_SUMMARY_CHARS = 2_000
 
 
 # ── JSON / JSONL ──────────────────────────────────────────────────────────────
@@ -48,6 +49,36 @@ def _summarise_json(obj, depth: int = 0, max_depth: int = 3) -> list[str]:
     else:
         lines.append(f"{'  '*depth}{str(obj)[:120]}")
     return lines
+
+
+_JSONL_PARAGRAPH_LIMIT = 50
+_JSONL_SAMPLE_LIMIT = 10
+
+
+def _warn_preview_limit(
+    ctx: CompilationContext, parser: str, source_format: str, *,
+    available: int = 0, record_limit: int = 0,
+    characters: int = 0, character_basis: str = "decoded_source",
+) -> None:
+    details = []
+    metadata: dict[str, object] = {
+        "parser": parser, "source_format": source_format, "warning_maturity": "candidate",
+    }
+    if available > record_limit:
+        details.append(f"Preview limited to the first {record_limit} of {available} available records.")
+        metadata.update(
+            record_limit=record_limit, available_record_count=available,
+            omitted_record_count=available - record_limit,
+        )
+    if characters > _MAX_JSON_CHARS:
+        label = "Serialized sample" if character_basis == "serialized_sample" else "Decoded JSON source preview"
+        details.append(f"{label} clipped to {_MAX_JSON_CHARS} of {characters} characters.")
+        metadata.update(
+            character_basis=character_basis, character_limit=_MAX_JSON_CHARS,
+            original_character_count=characters, omitted_character_count=characters - _MAX_JSON_CHARS,
+        )
+    if details:
+        ctx.warn(code="W_PREVIEW_LIMIT", message=" ".join(details), source=str(ctx.source), metadata=metadata)
 
 
 class JsonParser(ParserPlugin):
@@ -85,6 +116,7 @@ class JsonParser(ParserPlugin):
                     index=2,
                 ))
             else:
+                _warn_preview_limit(ctx, self.name, "json", characters=len(text))
                 blocks.append(Block(
                     type=BlockType.CODE_BLOCK,
                     content=text[:_MAX_JSON_CHARS] + "\n... (truncated)",
@@ -168,6 +200,7 @@ class JsonlParser(ParserPlugin):
         # plain-text-per-line AND emit W_PARSE_FALLBACK so the fallback is
         # visible (Phase 1: detection only, penalty=0; see #41-A).
         all_plain = len(parsed_lines) == 0 and plain_lines
+        source_format = "ndjson" if path.suffix.lower() == ".ndjson" else "jsonl"
         if all_plain:
             parsed_lines = plain_lines
             # Never include the failing record text in metadata — only the
@@ -177,7 +210,11 @@ class JsonlParser(ParserPlugin):
                 code="W_PARSE_FALLBACK",
                 message=(
                     "Strict JSONL parse failed on every non-empty record; "
-                    "content preserved as raw text-per-line."
+                    + (
+                        f"preview limited to the first {_JSONL_PARAGRAPH_LIMIT} non-empty lines."
+                        if len(plain_lines) > _JSONL_PARAGRAPH_LIMIT
+                        else "content preserved as raw text-per-line."
+                    )
                 ),
                 source=str(path),
                 metadata={
@@ -206,7 +243,7 @@ class JsonlParser(ParserPlugin):
                 source=str(path),
                 metadata={
                     "parser": self.name,
-                    "source_format": "ndjson" if path.suffix.lower() == ".ndjson" else "jsonl",
+                    "source_format": source_format,
                     "exception_class": first_failure_class,
                     "error_location": f"file line {first_failure_line}",
                     "record_total": total,
@@ -225,7 +262,11 @@ class JsonlParser(ParserPlugin):
             first = parsed_lines[0]
             if all_plain or isinstance(first, str):
                 # Plain-text records — emit as paragraphs (up to 50)
-                for i, record in enumerate(parsed_lines[:50]):
+                _warn_preview_limit(
+                    ctx, self.name, source_format,
+                    available=len(parsed_lines), record_limit=_JSONL_PARAGRAPH_LIMIT,
+                )
+                for i, record in enumerate(parsed_lines[:_JSONL_PARAGRAPH_LIMIT]):
                     text = record.strip() if isinstance(record, str) else str(record)
                     if text:
                         blocks.append(Block(type=BlockType.PARAGRAPH, content=text, index=i + 1))
@@ -234,7 +275,12 @@ class JsonlParser(ParserPlugin):
                 if isinstance(first, dict):
                     schema = "Keys: " + ", ".join(f"`{k}`" for k in list(first.keys())[:30])
                     blocks.append(Block(type=BlockType.PARAGRAPH, content=schema, index=1))
-                sample = _json.dumps(parsed_lines[:10], indent=2)
+                sample = _json.dumps(parsed_lines[:_JSONL_SAMPLE_LIMIT], indent=2)
+                _warn_preview_limit(
+                    ctx, self.name, source_format,
+                    available=len(parsed_lines), record_limit=_JSONL_SAMPLE_LIMIT,
+                    characters=len(sample), character_basis="serialized_sample",
+                )
                 blocks.append(Block(
                     type=BlockType.CODE_BLOCK,
                     content=sample[:_MAX_JSON_CHARS],
@@ -261,6 +307,7 @@ _XML_SKIP_TAGS = {
     "xref", "ref", "citation", "bibr", "ext-link",
 }
 _XML_MAX_BLOCKS = 250
+_XML_MAX_LEAF_CHARS = 2_000
 _XML_MAX_RAW_CHARS = 8_000
 _XML_MAX_DEPTH = 50   # prevents RecursionError on pathologically nested XML
 
@@ -281,13 +328,18 @@ def _collect_text(el: ET.Element) -> str:
     return " ".join(p.strip() for p in parts if p.strip())
 
 
-def _xml_to_blocks(root: ET.Element) -> tuple[list[Block], str | None]:
+def _xml_to_blocks(root: ET.Element) -> tuple[list[Block], str | None, dict[str, int]]:
+    limits: dict[str, int] = {}
     blocks: list[Block] = []
     idx = 0
     title: str | None = None
 
     def _walk(el: ET.Element, depth: int) -> None:
         nonlocal idx, title
+        if idx >= _XML_MAX_BLOCKS:
+            limits["block_limit"] = _XML_MAX_BLOCKS
+        if depth > _XML_MAX_DEPTH:
+            limits["depth_limit"] = _XML_MAX_DEPTH
         if idx >= _XML_MAX_BLOCKS or depth > _XML_MAX_DEPTH:
             return
 
@@ -315,7 +367,9 @@ def _xml_to_blocks(root: ET.Element) -> tuple[list[Block], str | None]:
             # Prefix with tag name so short values (port numbers, dates, booleans) survive
             # the page-number cleaner and remain interpretable by downstream LLMs
             content = f"{tag_name}: {direct_text}" if tag_name not in _XML_HEADING_TAGS else direct_text
-            blocks.append(Block(type=BlockType.PARAGRAPH, content=content[:2000], index=idx))
+            if len(content) > _XML_MAX_LEAF_CHARS:
+                limits["leaf_character_limit"] = _XML_MAX_LEAF_CHARS
+            blocks.append(Block(type=BlockType.PARAGRAPH, content=content[:_XML_MAX_LEAF_CHARS], index=idx))
             idx += 1
             return
 
@@ -360,7 +414,7 @@ def _xml_to_blocks(root: ET.Element) -> tuple[list[Block], str | None]:
             _walk(child, depth + 1)
 
     _walk(root, 0)
-    return blocks, title
+    return blocks, title, limits
 
 
 class XmlParser(ParserPlugin):
@@ -388,19 +442,36 @@ class XmlParser(ParserPlugin):
             ctx.error("XML_PARSE_ERROR", str(e))
             return ctx
 
-        content_blocks, title = _xml_to_blocks(root)
+        content_blocks, title, limits = _xml_to_blocks(root)
         for b in content_blocks:
             blocks.append(b.model_copy(update={"index": idx}))
             idx += 1
 
         # If very few blocks extracted, fall back to raw snippet
         if len(content_blocks) < 2:
+            if len(text) > _XML_MAX_RAW_CHARS:
+                limits["raw_character_limit"] = _XML_MAX_RAW_CHARS
             blocks.append(Block(
                 type=BlockType.CODE_BLOCK,
                 content=text[:_XML_MAX_RAW_CHARS],
                 language="xml",
                 index=idx,
             ))
+
+        if limits:
+            labels = {
+                "block_limit": "content blocks",
+                "depth_limit": "traversal depth",
+                "leaf_character_limit": "leaf characters",
+                "raw_character_limit": "raw preview characters",
+            }
+            details = ", ".join(f"{labels[key]} ({value})" for key, value in limits.items())
+            ctx.warn(
+                code="W_XML_EXTRACTION_LIMIT",
+                message=f"XML extraction limited by {details}. Check the source for omitted content.",
+                source=str(path),
+                metadata={"parser": self.name, "warning_maturity": "candidate", **limits},
+            )
 
         ctx.document = Document(
             source=str(path), file_type="xml",
@@ -435,9 +506,25 @@ class FeedParser(ParserPlugin):
         if feed_desc:
             blocks.append(Block(type=BlockType.PARAGRAPH, content=feed_desc, index=1))
         if feed_link:
-            blocks.append(Block(type=BlockType.METADATA, content=f"Source: {feed_link}", index=2))
+            blocks.append(Block(type=BlockType.METADATA, content=f"Source: {feed_link}", index=len(blocks)))
 
         idx = len(blocks)
+        if len(feed.entries) > _MAX_FEED_ITEMS:
+            total = len(feed.entries)
+            ctx.warn(
+                code="W_FEED_ENTRY_LIMIT",
+                message=f"Feed preview limited to the first {_MAX_FEED_ITEMS} of {total} parsed entries.",
+                source=str(path),
+                metadata={
+                    "parser": self.name,
+                    "entry_limit": _MAX_FEED_ITEMS,
+                    "available_entry_count": total,
+                    "omitted_entry_count": total - _MAX_FEED_ITEMS,
+                    "warning_maturity": "candidate",
+                },
+            )
+        clipped_summaries = 0
+        omitted_characters = 0
         for entry in feed.entries[:_MAX_FEED_ITEMS]:
             entry_title   = entry.get("title", "").strip()
             entry_summary = (entry.get("summary") or entry.get("content", [{}])[0].get("value", "")).strip()
@@ -455,8 +542,30 @@ class FeedParser(ParserPlugin):
                 from bs4 import BeautifulSoup
                 clean = BeautifulSoup(entry_summary, "html.parser").get_text(separator=" ", strip=True)
                 if clean:
-                    blocks.append(Block(type=BlockType.PARAGRAPH, content=clean[:2000], index=idx))
+                    if len(clean) > _MAX_FEED_SUMMARY_CHARS:
+                        clipped_summaries += 1
+                        omitted_characters += len(clean) - _MAX_FEED_SUMMARY_CHARS
+                    blocks.append(Block(
+                        type=BlockType.PARAGRAPH, content=clean[:_MAX_FEED_SUMMARY_CHARS], index=idx,
+                    ))
                     idx += 1
+
+        if clipped_summaries:
+            ctx.warn(
+                code="W_FEED_SUMMARY_LIMIT",
+                message=(
+                    f"Feed preview clipped {clipped_summaries} cleaned summaries at "
+                    f"{_MAX_FEED_SUMMARY_CHARS} characters each, omitting {omitted_characters} characters."
+                ),
+                source=str(path),
+                metadata={
+                    "parser": self.name,
+                    "character_limit": _MAX_FEED_SUMMARY_CHARS,
+                    "clipped_summary_count": clipped_summaries,
+                    "omitted_character_count": omitted_characters,
+                    "warning_maturity": "candidate",
+                },
+            )
 
         ctx.document = Document(
             source=str(path), file_type=ext,

@@ -199,12 +199,28 @@ def _html_table_to_tabledata(table: Tag, page: int | None = None) -> TableData |
     )
 
 
+def _list_ordinal(value: object, default: int) -> int:
+    # Bound decimal conversion even when the attribute is untrusted or malformed.
+    if isinstance(value, str):
+        digits = value.strip(" \t\n\r\f")
+        if re.fullmatch(r"[+-]?[0-9]{1,18}", digits):
+            return int(digits)
+    return default
+
+
 def _list_to_lines(element: Tag, ordered: bool, depth: int = 0) -> list[str]:
     lines = []
     indent = "  " * depth
-    for i, li in enumerate(element.find_all("li", recursive=False)):
+    items = element.find_all("li", recursive=False)
+    step = -1 if ordered and element.has_attr("reversed") else 1
+    ordinal = len(items) if step < 0 else 1
+    if ordered:
+        ordinal = _list_ordinal(element.get("start"), ordinal)
+    for li in items:
         if not isinstance(li, Tag):
             continue
+        if ordered:
+            ordinal = _list_ordinal(li.get("value"), ordinal)
         # Collect direct text only (skip nested ul/ol content to avoid duplication)
         direct_parts: list[str] = []
         for child in li.children:
@@ -218,8 +234,9 @@ def _list_to_lines(element: Tag, ordered: bool, depth: int = 0) -> list[str]:
                     direct_parts.append(t)
         direct_text = " ".join(direct_parts).strip()
         if direct_text:
-            prefix = f"{i + 1}." if ordered else "-"
+            prefix = f"{ordinal}." if ordered else "-"
             lines.append(f"{indent}{prefix} {direct_text}")
+        ordinal += step  # Even an empty item occupies a position.
         # Recurse into nested lists
         for nested in li.find_all(["ul", "ol"], recursive=False):
             if not isinstance(nested, Tag):
@@ -246,7 +263,8 @@ def _dl_to_key_value_group(dl_tag: Tag, page: int | None) -> KeyValueGroup | Non
             current_key = child.get_text(separator=" ", strip=True)
         elif tag == "dd" and current_key is not None:
             value = child.get_text(separator=" ", strip=True)
-            if value and len(value) <= 200:
+            # A native definition remains associated with its term regardless of length.
+            if value:
                 entries.append(KeyValueEntry(
                     key=current_key,
                     value=value,

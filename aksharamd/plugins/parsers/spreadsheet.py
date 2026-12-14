@@ -37,11 +37,13 @@ def _build_merged_ranges(ws) -> tuple[dict[tuple[int, int], tuple[int, int]], se
         for rng in ws.merged_cells.ranges:
             mr = rng.min_row - 1
             mc = rng.min_col - 1
+            if mr >= _MAX_ROWS_PER_SHEET + 1 or mc >= _MAX_COLS:
+                continue
             row_span = rng.max_row - rng.min_row + 1
             col_span = rng.max_col - rng.min_col + 1
             masters[(mr, mc)] = (row_span, col_span)
-            for row in range(rng.min_row, rng.max_row + 1):
-                for col in range(rng.min_col, rng.max_col + 1):
+            for row in range(rng.min_row, min(rng.max_row, _MAX_ROWS_PER_SHEET + 1) + 1):
+                for col in range(rng.min_col, min(rng.max_col, _MAX_COLS) + 1):
                     if row != rng.min_row or col != rng.min_col:
                         slaves.add((row - 1, col - 1))
     except Exception:
@@ -124,6 +126,9 @@ def _xlsx_cells_to_kv_group(cells: list, sheet_name: str) -> KeyValueGroup | Non
         row = row_map[r]
         key = row.get(0, "").strip()
         value = row.get(1, "").strip()
+        if value and not key:
+            # Retain the table and source coordinates instead of dropping an unlabelled value.
+            return None
         if key:
             entries.append(KeyValueEntry(
                 key=key,
@@ -174,7 +179,7 @@ class XlsxParser(ParserPlugin):
         blocks: list[Block] = []
         idx = 0
 
-        for sheet_name in wb.sheetnames:
+        for sheet_number, sheet_name in enumerate(wb.sheetnames, start=1):
             ws = wb[sheet_name]
             ws_f = wb_f[sheet_name] if wb_f is not None else None
 
@@ -186,8 +191,17 @@ class XlsxParser(ParserPlugin):
             cells: list[TableCell] = []
             col_count = 0
             rows_added = 0
+            clipped_merges = 0
 
-            for r_idx, row in enumerate(ws.iter_rows(max_row=_MAX_ROWS_PER_SHEET + 1)):
+            # Normal worksheets materialize missing cells through max_row.
+            # Capture dimensions before iteration so the cap cannot grow the sheet.
+            worksheet_rows = ws.max_row
+            worksheet_columns = ws.max_column
+            row_limit = _MAX_ROWS_PER_SHEET + 1
+            if not read_only and worksheet_rows is not None:
+                row_limit = min(row_limit, worksheet_rows)
+            col_limit = min(worksheet_columns, _MAX_COLS) if worksheet_columns else None
+            for r_idx, row in enumerate(ws.iter_rows(max_row=row_limit, max_col=col_limit)):
                 for c_idx, cell in enumerate(row):
                     if c_idx >= _MAX_COLS:
                         break
@@ -195,6 +209,13 @@ class XlsxParser(ParserPlugin):
                         continue
 
                     row_span, col_span = masters.get((r_idx, c_idx), (1, 1))
+
+                    span_metadata = {}
+                    if r_idx + row_span > row_limit or c_idx + col_span > _MAX_COLS:
+                        span_metadata = {"source_row_span": row_span, "source_column_span": col_span}
+                        row_span = min(row_span, row_limit - r_idx)
+                        col_span = min(col_span, _MAX_COLS - c_idx)
+                        clipped_merges += 1
 
                     # Get cached display value
                     raw_val = cell.value
@@ -236,8 +257,33 @@ class XlsxParser(ParserPlugin):
                         formula=formula,
                         data_type=data_type or (cell.data_type if hasattr(cell, 'data_type') else None),
                         number_format=number_format,
+                        metadata=span_metadata,
                     ))
                 rows_added = r_idx + 1
+
+            # Report extents before key-value conversion can exit the sheet early.
+            limits: dict[str, int] = {}
+            if worksheet_rows and worksheet_rows > _MAX_ROWS_PER_SHEET + 1:
+                limits.update(worksheet_rows=worksheet_rows, row_limit=_MAX_ROWS_PER_SHEET + 1)
+            if worksheet_columns and worksheet_columns > _MAX_COLS:
+                limits.update(worksheet_columns=worksheet_columns, column_limit=_MAX_COLS)
+            if clipped_merges:
+                limits["clipped_merge_count"] = clipped_merges
+            if limits:
+                ctx.warn(
+                    code="W_XLSX_PREVIEW_LIMIT",
+                    message=(
+                        f"Sheet {sheet_number} extends beyond the workbook preview. "
+                        "Check the source for additional values."
+                    ),
+                    source=str(path),
+                    metadata={
+                        "parser": self.name,
+                        "sheet_number": sheet_number,
+                        "warning_maturity": "candidate",
+                        **limits,
+                    },
+                )
 
             if not cells:
                 continue
@@ -247,7 +293,7 @@ class XlsxParser(ParserPlugin):
             populated_row_count = len(populated_rows)
 
             # Check for two-column key-value layout
-            if _is_kv_region(cells, populated_row_count, col_count):
+            if not clipped_merges and _is_kv_region(cells, populated_row_count, col_count):
                 kv_group = _xlsx_cells_to_kv_group(cells, sheet_name)
                 if kv_group is not None:
                     kv_block = Block.from_key_value_group(
@@ -261,7 +307,7 @@ class XlsxParser(ParserPlugin):
                     continue  # skip the normal table-block emission for this sheet
 
             # Omitted row count from worksheet metadata
-            actual_max = getattr(ws, 'max_row', None) or rows_added
+            actual_max = worksheet_rows or rows_added
             omitted = max(0, actual_max - rows_added)
 
             table = TableData(
@@ -410,14 +456,54 @@ class CsvParser(ParserPlugin):
         ncols = min(max(len(r) for r in all_rows[:nrows]), _MAX_COLS)
 
         cells: list[TableCell] = []
+        affected_rows = 0
+        omitted_fields = 0
+        clipped_cells = 0
         for r_idx, row in enumerate(all_rows[:nrows]):
+            if len(row) > ncols:
+                affected_rows += 1
+                omitted_fields += len(row) - ncols
             for c_idx in range(ncols):
                 val = row[c_idx] if c_idx < len(row) else ""
+                display = _trunc(val)
+                # Only clipped values carry an extra character beyond the limit (the ellipsis).
+                if len(display) > _CELL_TEXT_MAX:
+                    clipped_cells += 1
                 cells.append(TableCell(
-                    text=_trunc(val),
+                    text=display,
                     row=r_idx,
                     column=c_idx,
                 ))
+
+        if affected_rows:
+            ctx.warn(
+                code="W_CSV_COLUMN_LIMIT",
+                message=(
+                    f"Delimited preview omitted {omitted_fields} fields beyond column {_MAX_COLS} "
+                    f"across {affected_rows} preview rows."
+                ),
+                source=str(path),
+                metadata={
+                    "parser": self.name,
+                    "column_limit": _MAX_COLS,
+                    "affected_row_count": affected_rows,
+                    "omitted_field_count": omitted_fields,
+                    "warning_maturity": "candidate",
+                },
+            )
+
+        if clipped_cells:
+            ctx.warn(
+                code="W_CSV_CELL_LIMIT",
+                message=f"Delimited preview clipped {clipped_cells} cell values at {_CELL_TEXT_MAX} characters.",
+                source=str(path),
+                metadata={
+                    "parser": self.name,
+                    "character_limit": _CELL_TEXT_MAX,
+                    "clipped_cell_count": clipped_cells,
+                    "warning_maturity": "candidate",
+                },
+            )
 
         omitted = len(all_rows) - nrows
         method = ExtractionMethod.TSV_NATIVE if ext == "tsv" else ExtractionMethod.CSV_NATIVE

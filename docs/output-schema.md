@@ -245,7 +245,64 @@ All validation issues found during compilation, including both errors and warnin
 
 See [readiness-score.md](readiness-score.md) for a complete list of warning codes and their recommended actions.
 
-**Metadata privacy invariant.** Warnings that describe extraction fallbacks or omissions (currently `W_PARSE_FALLBACK`, `W_PARSE_PARTIAL`, `W_PDF_ATTACHMENT_IGNORED`) carry structured metadata about *what* happened — parser name, source format, exception class, safe line/column location, or omission counts — and deliberately exclude the raw text of the malformed input, the failing snippet, the exception message string, and any attachment filenames or bytes, because those can carry source content that a caller may consider sensitive. Regression tests in `tests/test_parsers/test_parse_fallback.py`, `tests/test_parsers/test_jsonl_partial.py` and `tests/test_plugins/test_pdf_attachment_warning.py` lock the invariant in.
+**JSON preview limits.** One `W_PREVIEW_LIMIT` issue can report both limits.
+Fields appear only for limits exceeded.
+
+- `available_record_count` counts JSON Lines records after parse failures are
+  excluded, or non-empty lines for all-plain fallback. `record_limit` is 50
+  for paragraph previews and 10 for structured samples. `omitted_record_count`
+  counts records beyond that window. Empty strings may yield no paragraph.
+- `character_basis` identifies the decoded valid JSON source (`decoded_source`)
+  or the formatted JSON Lines sample (`serialized_sample`). The latter includes
+  escaping and indentation. `original_character_count`, `character_limit`
+  (40,000) and `omitted_character_count` refer to that string before clipping.
+  A clipped code block can end within a record. Counts describe the preview,
+  not bytes, summary coverage or the number of complete exported records.
+
+**Feed entry window.** `W_FEED_ENTRY_LIMIT` reports the parsed entry count
+(`available_entry_count`), the first 50 entries considered (`entry_limit`)
+and the number outside that window (`omitted_entry_count`). These counts
+describe the feed parser's input to rendering. They do not measure upstream
+losses or how many entries produced visible text.
+
+**Feed summary clipping.** `W_FEED_SUMMARY_LIMIT` reports how many summaries
+or fallback content fields exceeded 2,000 characters after markup removal
+(`clipped_summary_count` and `character_limit`). `omitted_character_count`
+sums the clipped characters within the preview window only.
+
+**XML extraction limits.** One `W_XML_EXTRACTION_LIMIT` lists only triggered
+limits. `block_limit` (250 content blocks, including headings) and `depth_limit`
+(root at zero, visits through depth 50) flag stopped traversal. A stopped
+visit need not contain useful text. `leaf_character_limit` (2,000) includes
+the rendered tag prefix. `raw_character_limit` (8,000) applies only to the
+decoded fallback snippet. Neither traversal flag estimates lost elements.
+These XML and feed diagnostics carry no readiness penalty.
+
+**CSV and TSV field omissions.** `W_CSV_COLUMN_LIMIT` counts parsed fields
+past column 20 (`column_limit`) in preview rows, including the header.
+`affected_row_count` counts rows wider than the limit. `omitted_field_count`
+includes explicitly empty fields and excludes rows outside the preview.
+
+**CSV and TSV cell clipping.** `W_CSV_CELL_LIMIT` reports the number of
+preview cells (`clipped_cell_count`) whose normalized text exceeded 80
+characters (`character_limit`) before the ellipsis was added. The count
+includes header cells and excludes omitted rows and fields. Both delimited
+preview warnings carry no readiness penalty.
+
+**Workbook preview limits.** `W_XLSX_PREVIEW_LIMIT` identifies the one-based
+`sheet_number` when the reported extent exceeds 501 rows including the header
+(`worksheet_rows`, `row_limit`) or 20 columns (`worksheet_columns`,
+`column_limit`). Dimensions can include formatting and blanks. They may also
+be missing or inaccurate in streaming mode. The warning carries no readiness
+penalty and does not estimate how many populated cells were omitted.
+
+For merged cells whose anchor falls inside the preview, the rendered span
+covers the visible intersection. When clipped, the anchor's metadata retains
+`source_row_span` and `source_column_span`. `clipped_merge_count` in the
+worksheet warning counts these anchors. Streaming mode lacks native merge
+information.
+
+**Metadata privacy invariant.** Warnings that describe extraction fallbacks or omissions (currently `W_PARSE_FALLBACK`, `W_PARSE_PARTIAL`, `W_PREVIEW_LIMIT`, `W_PDF_ATTACHMENT_IGNORED`) carry structured metadata about *what* happened — parser name, source format, exception class, safe line/column location, or omission counts — and deliberately exclude the raw text of the malformed input, the failing snippet, the exception message string, and any attachment filenames or bytes, because those can carry source content that a caller may consider sensitive. Regression tests in `tests/test_parsers/test_parse_fallback.py`, `tests/test_parsers/test_jsonl_partial.py` and `tests/test_plugins/test_pdf_attachment_warning.py` lock the invariant in.
 
 ### PDF-specific document metadata
 
