@@ -246,7 +246,8 @@ def _dl_to_key_value_group(dl_tag: Tag, page: int | None) -> KeyValueGroup | Non
             current_key = child.get_text(separator=" ", strip=True)
         elif tag == "dd" and current_key is not None:
             value = child.get_text(separator=" ", strip=True)
-            if value and len(value) <= 200:
+            # A native definition remains associated with its term regardless of length.
+            if value:
                 entries.append(KeyValueEntry(
                     key=current_key,
                     value=value,
