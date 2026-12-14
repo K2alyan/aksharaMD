@@ -410,7 +410,12 @@ class CsvParser(ParserPlugin):
         ncols = min(max(len(r) for r in all_rows[:nrows]), _MAX_COLS)
 
         cells: list[TableCell] = []
+        affected_rows = 0
+        omitted_fields = 0
         for r_idx, row in enumerate(all_rows[:nrows]):
+            if len(row) > ncols:
+                affected_rows += 1
+                omitted_fields += len(row) - ncols
             for c_idx in range(ncols):
                 val = row[c_idx] if c_idx < len(row) else ""
                 cells.append(TableCell(
@@ -418,6 +423,23 @@ class CsvParser(ParserPlugin):
                     row=r_idx,
                     column=c_idx,
                 ))
+
+        if affected_rows:
+            ctx.warn(
+                code="W_CSV_COLUMN_LIMIT",
+                message=(
+                    f"Delimited preview omitted {omitted_fields} fields beyond column {_MAX_COLS} "
+                    f"across {affected_rows} preview rows."
+                ),
+                source=str(path),
+                metadata={
+                    "parser": self.name,
+                    "column_limit": _MAX_COLS,
+                    "affected_row_count": affected_rows,
+                    "omitted_field_count": omitted_fields,
+                    "warning_maturity": "candidate",
+                },
+            )
 
         omitted = len(all_rows) - nrows
         method = ExtractionMethod.TSV_NATIVE if ext == "tsv" else ExtractionMethod.CSV_NATIVE
