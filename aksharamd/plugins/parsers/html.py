@@ -252,6 +252,12 @@ def _dl_to_key_value_group(dl_tag: Tag, page: int | None) -> KeyValueGroup | Non
     """Parse a <dl> element into a KeyValueGroup. Returns None if insufficient entries."""
     from ...models.key_value import KeyValueEntry, KeyValueGroup
 
+    # A flat key/value list cannot represent shared definitions. Let the
+    # normal walker retain each term and value once in source order.
+    tags = [child.name for child in dl_tag.children if isinstance(child, Tag)]
+    if tags != ["dt", "dd"] * (len(tags) // 2):
+        return None
+
     entries = []
     current_key: str | None = None
 
@@ -489,7 +495,7 @@ def _walk(
             else:
                 # Leaf container: only text + inline tags — emit full text directly
                 text = child.get_text(separator=" ", strip=True)
-                if text and len(text) > 15:
+                if text and (len(text) > 15 or tag in {"dt", "dd"}):
                     blocks.append(Block(
                         type=BlockType.PARAGRAPH,
                         content=text,
