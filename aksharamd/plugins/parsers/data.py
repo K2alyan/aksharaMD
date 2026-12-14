@@ -506,7 +506,7 @@ class FeedParser(ParserPlugin):
         if feed_desc:
             blocks.append(Block(type=BlockType.PARAGRAPH, content=feed_desc, index=1))
         if feed_link:
-            blocks.append(Block(type=BlockType.METADATA, content=f"Source: {feed_link}", index=2))
+            blocks.append(Block(type=BlockType.METADATA, content=f"Source: {feed_link}", index=len(blocks)))
 
         idx = len(blocks)
         if len(feed.entries) > _MAX_FEED_ITEMS:
