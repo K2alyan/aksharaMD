@@ -270,6 +270,14 @@ or fallback content fields exceeded 2,000 characters after markup removal
 (`clipped_summary_count` and `character_limit`). `omitted_character_count`
 sums the clipped characters within the preview window only.
 
+**XML extraction limits.** One `W_XML_EXTRACTION_LIMIT` lists only triggered
+limits. `block_limit` (250 content blocks, including headings) and `depth_limit`
+(root at zero, visits through depth 50) flag stopped traversal. A stopped
+visit need not contain useful text. `leaf_character_limit` (2,000) includes
+the rendered tag prefix. `raw_character_limit` (8,000) applies only to the
+decoded fallback snippet. Neither traversal flag estimates lost elements.
+These XML and feed diagnostics carry no readiness penalty.
+
 **Metadata privacy invariant.** Warnings that describe extraction fallbacks or omissions (currently `W_PARSE_FALLBACK`, `W_PARSE_PARTIAL`, `W_PREVIEW_LIMIT`, `W_PDF_ATTACHMENT_IGNORED`) carry structured metadata about *what* happened — parser name, source format, exception class, safe line/column location, or omission counts — and deliberately exclude the raw text of the malformed input, the failing snippet, the exception message string, and any attachment filenames or bytes, because those can carry source content that a caller may consider sensitive. Regression tests in `tests/test_parsers/test_parse_fallback.py`, `tests/test_parsers/test_jsonl_partial.py` and `tests/test_plugins/test_pdf_attachment_warning.py` lock the invariant in.
 
 ### PDF-specific document metadata

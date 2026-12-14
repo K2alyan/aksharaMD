@@ -307,6 +307,7 @@ _XML_SKIP_TAGS = {
     "xref", "ref", "citation", "bibr", "ext-link",
 }
 _XML_MAX_BLOCKS = 250
+_XML_MAX_LEAF_CHARS = 2_000
 _XML_MAX_RAW_CHARS = 8_000
 _XML_MAX_DEPTH = 50   # prevents RecursionError on pathologically nested XML
 
@@ -327,13 +328,18 @@ def _collect_text(el: ET.Element) -> str:
     return " ".join(p.strip() for p in parts if p.strip())
 
 
-def _xml_to_blocks(root: ET.Element) -> tuple[list[Block], str | None]:
+def _xml_to_blocks(root: ET.Element) -> tuple[list[Block], str | None, dict[str, int]]:
+    limits: dict[str, int] = {}
     blocks: list[Block] = []
     idx = 0
     title: str | None = None
 
     def _walk(el: ET.Element, depth: int) -> None:
         nonlocal idx, title
+        if idx >= _XML_MAX_BLOCKS:
+            limits["block_limit"] = _XML_MAX_BLOCKS
+        if depth > _XML_MAX_DEPTH:
+            limits["depth_limit"] = _XML_MAX_DEPTH
         if idx >= _XML_MAX_BLOCKS or depth > _XML_MAX_DEPTH:
             return
 
@@ -361,7 +367,9 @@ def _xml_to_blocks(root: ET.Element) -> tuple[list[Block], str | None]:
             # Prefix with tag name so short values (port numbers, dates, booleans) survive
             # the page-number cleaner and remain interpretable by downstream LLMs
             content = f"{tag_name}: {direct_text}" if tag_name not in _XML_HEADING_TAGS else direct_text
-            blocks.append(Block(type=BlockType.PARAGRAPH, content=content[:2000], index=idx))
+            if len(content) > _XML_MAX_LEAF_CHARS:
+                limits["leaf_character_limit"] = _XML_MAX_LEAF_CHARS
+            blocks.append(Block(type=BlockType.PARAGRAPH, content=content[:_XML_MAX_LEAF_CHARS], index=idx))
             idx += 1
             return
 
@@ -406,7 +414,7 @@ def _xml_to_blocks(root: ET.Element) -> tuple[list[Block], str | None]:
             _walk(child, depth + 1)
 
     _walk(root, 0)
-    return blocks, title
+    return blocks, title, limits
 
 
 class XmlParser(ParserPlugin):
@@ -434,19 +442,36 @@ class XmlParser(ParserPlugin):
             ctx.error("XML_PARSE_ERROR", str(e))
             return ctx
 
-        content_blocks, title = _xml_to_blocks(root)
+        content_blocks, title, limits = _xml_to_blocks(root)
         for b in content_blocks:
             blocks.append(b.model_copy(update={"index": idx}))
             idx += 1
 
         # If very few blocks extracted, fall back to raw snippet
         if len(content_blocks) < 2:
+            if len(text) > _XML_MAX_RAW_CHARS:
+                limits["raw_character_limit"] = _XML_MAX_RAW_CHARS
             blocks.append(Block(
                 type=BlockType.CODE_BLOCK,
                 content=text[:_XML_MAX_RAW_CHARS],
                 language="xml",
                 index=idx,
             ))
+
+        if limits:
+            labels = {
+                "block_limit": "content blocks",
+                "depth_limit": "traversal depth",
+                "leaf_character_limit": "leaf characters",
+                "raw_character_limit": "raw preview characters",
+            }
+            details = ", ".join(f"{labels[key]} ({value})" for key, value in limits.items())
+            ctx.warn(
+                code="W_XML_EXTRACTION_LIMIT",
+                message=f"XML extraction limited by {details}. Check the source for omitted content.",
+                source=str(path),
+                metadata={"parser": self.name, "warning_maturity": "candidate", **limits},
+            )
 
         ctx.document = Document(
             source=str(path), file_type="xml",
