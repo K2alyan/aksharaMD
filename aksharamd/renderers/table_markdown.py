@@ -9,7 +9,8 @@ def render_table_markdown(table: TableData) -> str:
     Policy:
     - Rows ordered by row index (ascending).
     - Columns ordered by column index (ascending).
-    - Separator always emitted after row 0, regardless of header_detection.
+    - A promoted XLSX label/value sheet gets a blank Markdown header.
+    - Other tables use a separator after row 0.
       When header_detection='none', the semantic truth (header_rows=[]) is preserved
       in table_data; the separator is a compatibility artifact for valid GFM.
     - Pipe chars in cell text escaped as \\|.
@@ -20,6 +21,9 @@ def render_table_markdown(table: TableData) -> str:
     """
     if table.row_count == 0 or table.column_count == 0:
         return ""
+
+    if table.metadata.get("xlsx_label_value"):
+        return render_row_range(table, 0, table.row_count - 1)
 
     # Build display grid: (row, col) -> rendered text
     grid: dict[tuple[int, int], str] = {}
@@ -55,8 +59,10 @@ def render_row_range(table: TableData, row_start: int, row_end: int) -> str:
     if row_start > row_end:
         return ""
 
-    header_rows_sorted = sorted(table.header_rows) if table.header_rows else [0]
-    last_header = header_rows_sorted[-1]
+    # Never promote a measurement into a repeated header.
+    label_value = table.metadata.get("xlsx_label_value")
+    header_rows_sorted = sorted(table.header_rows) if label_value else sorted(table.header_rows or [0])
+    last_header = header_rows_sorted[-1] if header_rows_sorted else -1
 
     # Prepend header for body-only ranges
     if row_start > last_header:
@@ -69,6 +75,8 @@ def render_row_range(table: TableData, row_start: int, row_end: int) -> str:
         grid[(cell.row, cell.column)] = _render_cell_text(cell.text)
 
     lines: list[str] = []
+    if label_value:
+        lines.extend(["| " + " | ".join([value] * table.column_count) + " |" for value in ("", "---")])
     for r in rows_to_render:
         row_parts = [grid.get((r, c), " ") for c in range(table.column_count)]
         lines.append("| " + " | ".join(row_parts) + " |")

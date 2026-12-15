@@ -7,7 +7,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 import chardet
-from bs4 import BeautifulSoup, CData, Comment, NavigableString, Tag
+from bs4 import BeautifulSoup, CData, NavigableString, Tag
 
 from ...context import CompilationContext
 from ...models.asset import Asset
@@ -87,6 +87,11 @@ def _read_file(path: Path) -> str:
     return raw.decode(enc, errors="replace")
 
 
+# Bound the rendered rectangle too: sparse rows still allocate a dense display.
+_MAX_GRID_COLUMNS = 1024
+_MAX_GRID_SLOTS = 100_000
+
+
 class _UnsupportedSpan(ValueError):
     """A bounded, non-overlapping grid cannot represent the source cells."""
 
@@ -113,6 +118,12 @@ def _html_table_to_tabledata(table: Tag, page: int | None = None) -> TableData |
 
     if not all_trs:
         return None
+    # A recovered row outside a section or inside another row cannot be
+    # assigned coordinates reliably. Ignore rows owned by nested tables.
+    if any(row.parent is not table and (
+        row.parent is None or row.parent.name not in sections or row.parent.parent is not table
+    ) for row in table.find_all("tr") if row.find_parent("table") is table):
+        raise _UnsupportedSpan
 
     # Grid normalization: track occupied positions for rowspan/colspan
     grid_occupied: dict[tuple[int, int], bool] = {}
@@ -149,7 +160,9 @@ def _html_table_to_tabledata(table: Tag, page: int | None = None) -> TableData |
                 rowspan = 1
             # HTML rowspan=0 extends through the rest of the current group.
             rowspan = min(max(1, rowspan or remaining), remaining)
-            if colspan > 50 or rowspan > 50:
+            width = c_idx + colspan
+            if (colspan > 50 or rowspan > 50 or width > _MAX_GRID_COLUMNS
+                    or width * row_count > _MAX_GRID_SLOTS):
                 raise _UnsupportedSpan
 
             cell_text = cell_tag.get_text(separator=' ', strip=True)
@@ -212,6 +225,16 @@ def _html_table_to_tabledata(table: Tag, page: int | None = None) -> TableData |
     )
 
 
+def _has_unowned_list_text(element: Tag) -> bool:
+    for node in element.children:
+        if isinstance(node, Tag):
+            if node.name != "li" and node.get_text(strip=True):
+                return True
+        elif isinstance(node, NavigableString) and type(node) in (NavigableString, CData) and node.strip():
+            return True
+    return False
+
+
 def _list_ordinal(value: object, default: int) -> int:
     # Bound decimal conversion even when the attribute is untrusted or malformed.
     if isinstance(value, str):
@@ -233,7 +256,7 @@ def _text_and_blocks(element: Tag, block_names: set[str]) -> Iterator[str | Tag]
             continue
         if isinstance(child, Tag):
             text = child.get_text(separator=" ", strip=True)
-        elif isinstance(child, NavigableString) and not isinstance(child, Comment):
+        elif isinstance(child, NavigableString) and type(child) in (NavigableString, CData):
             text = child.strip()
         else:
             continue
@@ -265,14 +288,13 @@ def _list_parts(item: Tag) -> Iterator[str | Tag]:
         yield " ".join(words)
 
 
-def _list_to_lines(element: Tag, ordered: bool, depth: int = 0) -> tuple[list[str], bool]:
+def _list_to_lines(element: Tag, ordered: bool, depth: int = 0, indent: str = "") -> tuple[list[str], bool]:
     if depth >= _MAX_DEPTH:
         # BeautifulSoup walks visible descendants without Python recursion.
         text = element.get_text(separator=" ", strip=True)
         return ([f"{'  ' * depth}{text}"] if text else []), True
     flattened = False
     lines = []
-    indent = "  " * depth
     items = element.find_all("li", recursive=False)
     step = -1 if ordered and element.has_attr("reversed") else 1
     ordinal = len(items) if step < 0 else 1
@@ -285,15 +307,24 @@ def _list_to_lines(element: Tag, ordered: bool, depth: int = 0) -> tuple[list[st
             ordinal = _list_ordinal(li.get("value"), ordinal)
         prefix = f"{ordinal}." if ordered else "-"
         marker = prefix
-        for part in _list_parts(li):
+        parts = list(_list_parts(li))
+        # Keep a returning paragraph out of the last nested item. Without
+        # blank lines Markdown readers accept it as a lazy continuation.
+        returns = any(isinstance(p, Tag) for p in parts[:-1])
+        child_indent = indent + " " * (len(prefix) + 1 if returns else 2)
+        for part in parts:
             if isinstance(part, Tag):
-                nested, limited = _list_to_lines(part, ordered=part.name == "ol", depth=depth + 1)
+                nested, limited = _list_to_lines(part, part.name == "ol", depth + 1, child_indent)
                 flattened |= limited
                 if nested and marker == prefix:
                     lines.append(f"{indent}{prefix}")
                     marker = " " * len(prefix)
+                elif nested and returns and part.name == "ol":
+                    lines.append("")
                 lines.extend(nested)
             else:
+                if marker != prefix:
+                    lines.append("")
                 lines.append(f"{indent}{marker} {part}")
                 marker = " " * len(prefix)
         ordinal += step  # Even an empty item occupies a position.
@@ -309,16 +340,20 @@ def _dl_to_key_value_group(dl_tag: Tag, page: int | None) -> KeyValueGroup | Non
 
     # A flat key/value list cannot represent shared definitions. Let the
     # normal walker retain each term and value once in source order.
-    tags = [child.name for child in dl_tag.children if isinstance(child, Tag)]
+    members = [child for child in dl_tag.children if isinstance(child, Tag)]
+    if members and all(child.name == "div" for child in members):
+        pairs = [[t for t in child.children if isinstance(t, Tag)] for child in members]
+        if any([t.name for t in pair] != ["dt", "dd"] for pair in pairs):
+            return None
+        members = [t for pair in pairs for t in pair]
+    tags = [child.name for child in members]
     if tags != ["dt", "dd"] * (len(tags) // 2):
         return None
 
     entries = []
     current_key: str | None = None
 
-    for child in dl_tag.children:
-        if not isinstance(child, Tag):
-            continue
+    for child in members:
         tag = (child.name or "").lower()
         if tag == "dt":
             current_key = child.get_text(separator=" ", strip=True)
@@ -357,6 +392,30 @@ _BLOCK_TAGS = _STRUCTURAL_TAGS | _CONTAINER_TAGS | {"dt", "dd"}
 
 def _has_block_children(el: Tag) -> bool:
     return any(isinstance(c, Tag) and c.name in _BLOCK_TAGS for c in el.children)
+
+
+def _definition_groups(dl: Tag) -> Iterator[list[Tag]]:
+    """Keep a run of terms with all following definitions, respecting div boundaries."""
+    group: list[Tag] = []
+    for item in dl.children:
+        if not isinstance(item, Tag):
+            continue
+        if item.name == "div":
+            if group:
+                yield group
+                group = []
+            children = [c for c in item.children if isinstance(c, Tag)]
+            if children and all(c.name in {"dt", "dd"} for c in children):
+                yield children
+            elif item.get_text(strip=True):
+                yield [item]
+            continue
+        if group and item.name != "dd" and group[-1].name != "dt":
+            yield group
+            group = []
+        group.append(item)
+    if group:
+        yield group
 
 
 def _walk(
@@ -464,25 +523,42 @@ def _walk(
             try:
                 table_data = _html_table_to_tabledata(child)
             except _UnsupportedSpan:
-                # No synthetic cell coordinates for conflicting source geometry.
-                blocks.append(Block(
-                    type=BlockType.PARAGRAPH, content=child.get_text(separator=" ", strip=True),
-                    index=idx[0], metadata={"table_span_fallback": True},
-                ))
-                idx[0] += 1
+                table_data = None
+            if table_data is None:
+                text = child.get_text(separator=" ", strip=True)
+                if text:
+                    blocks.append(Block(
+                        type=BlockType.PARAGRAPH, content=text,
+                        index=idx[0], metadata={"table_span_fallback": True},
+                    ))
+                    idx[0] += 1
                 continue
-            if table_data is not None:
-                blocks.append(Block.from_table(table_data, index=idx[0]))
-                idx[0] += 1
+            blocks.append(Block.from_table(table_data, index=idx[0]))
+            idx[0] += 1
 
         # ── Lists ──────────────────────────────────────────────────────────────
         elif tag in ("ul", "ol"):
+            if _has_unowned_list_text(child) or any(
+                _has_unowned_list_text(sub) for sub in child.find_all(["ol", "ul"]) if isinstance(sub, Tag)
+            ):
+                text = child.get_text(separator=" ", strip=True)
+                if text:
+                    blocks.append(Block(type=BlockType.PARAGRAPH, content=text, index=idx[0],
+                                        metadata={"list_text_fallback": True}))
+                    idx[0] += 1
+                continue
             lines, flattened = _list_to_lines(child, ordered=(tag == "ol"))
+            literal_only = (child.has_attr("reversed") or child.find(["ol", "ul"]) is not None
+                            or child.find("li", value=True) is not None
+                            or any(re.match(r"^\s*(?:-|[+-]?\d+\.)\s+[-+*]\s", line) for line in lines))
             if lines:
                 blocks.append(Block(
                     type=BlockType.LIST,
                     content="\n".join(lines),
-                    metadata={"list_depth_limited": True} if flattened else {},
+                    metadata={
+                        **({"list_depth_limited": True} if flattened else {}),
+                        **({"literal_list_markers": True} if literal_only else {}),
+                    },
                     index=idx[0],
                 ))
                 idx[0] += 1
@@ -532,7 +608,7 @@ def _walk(
             src: str = _src_raw if isinstance(_src_raw, str) else ""
             alt: str | None = _alt_raw if isinstance(_alt_raw, str) else None
             if src or alt:
-                asset_id = f"img_{idx[0]}"
+                asset_id = f"definition_img_{len(assets)}" if in_definition else f"img_{idx[0]}"
                 img_bytes = _extract_image_bytes(src, source_path)
                 assets.append(Asset(
                     id=asset_id,
@@ -567,8 +643,22 @@ def _walk(
                 blocks.append(kv_block)
                 idx[0] += 1
             else:
-                # Fall back to walking children for <dl> with insufficient entries
-                _walk(child, blocks, assets, idx, depth + 1, source_path)
+                # A single retrieval unit keeps shared terms together with
+                # their values even when the group exceeds the token target.
+                for members in _definition_groups(child):
+                    lines = []
+                    flags = {"definition_group": True}
+                    for member in members:
+                        fragments: list[Block] = []
+                        _walk(member, fragments, assets, [0], depth + 1, source_path, in_definition=True)
+                        role = {"dt": "Term", "dd": "Definition"}.get(member.name, "Content")
+                        text = " ".join(b.content for b in fragments if b.content) or "[empty]"
+                        lines.append(f"{role} - {text}")
+                        for fragment in fragments:
+                            flags.update({k: True for k, v in fragment.metadata.items() if v is True})
+                    blocks.append(Block(type=BlockType.PARAGRAPH, content="\n".join(lines),
+                                        index=idx[0], metadata=flags))
+                    idx[0] += 1
 
         # ── Container — transparent, recurse ───────────────────────────────────
         elif tag in _CONTAINER_TAGS or tag not in _STRUCTURAL_TAGS:
@@ -618,10 +708,21 @@ class HTMLParser(ParserPlugin):
         _body = soup.find("body") or soup
         body: Tag = _body if isinstance(_body, Tag) else soup
         _walk(body, blocks, assets, idx, source_path=path)
+        for flag, code, message in (
+            ("definition_group", "W_HTML_DEFINITION_GROUP",
+             "Complex definitions use labeled text. Inner formatting may be lost."),
+            ("list_text_fallback", "W_HTML_LIST_TEXT",
+             "List content outside items was retained as text without inferred numbering."),
+            ("literal_list_markers", "W_HTML_LIST_RENDERING",
+             "Literal list markers may render with different numbering, nesting or continuation ownership."),
+        ):
+            if any(b.metadata.get(flag) for b in blocks):
+                ctx.warn(code=code, message=message, source=str(path),
+                         metadata={"parser": self.name, "warning_maturity": "candidate"})
         if any(b.metadata.get("table_span_fallback") for b in blocks):
             ctx.warn(
                 code="W_HTML_TABLE_SPAN",
-                message="A table had overlapping spans or spans exceeding 50 rows or columns. "
+                message="A table had unsupported rows, conflicting spans or exceeded grid limits. "
                         "Only text was retained. Cell relationships are unavailable.",
                 source=str(path),
                 metadata={"parser": self.name, "warning_maturity": "candidate"},

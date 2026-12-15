@@ -193,7 +193,9 @@ def test_nested_rows_stay_in_parent_cell(tmp_path):
 
 def test_incomplete_definition_keeps_unpaired_label(tmp_path):
     ctx = _parse("<dl><dt>Dose</dt><dd></dd><dt>Unit</dt><dd>mg</dd></dl>", tmp_path)
-    assert [b.content for b in ctx.document.blocks] == ["Dose", "Unit", "mg"]
+    assert [b.content for b in ctx.document.blocks] == [
+        "Term - Dose\nDefinition - [empty]", "Term - Unit\nDefinition - mg",
+    ]
 
 
 def test_shared_definition_preserves_inline_runs_around_blocks(tmp_path):
@@ -201,7 +203,9 @@ def test_shared_definition_preserves_inline_runs_around_blocks(tmp_path):
         "<dl><dt>A</dt><dt>B</dt><dd>Before <span>-7</span><!--omit-->"
         "<p>Control</p>After <em>mg</em></dd></dl>", tmp_path,
     )
-    assert [b.content for b in ctx.document.blocks] == ["A", "B", "Before -7", "Control", "After mg"]
+    assert [b.content for b in ctx.document.blocks] == [
+        "Term - A\nTerm - B\nDefinition - Before -7 Control After mg",
+    ]
 
 
 def test_nested_list_continuation_and_comment(tmp_path):
@@ -210,5 +214,5 @@ def test_nested_list_continuation_and_comment(tmp_path):
         '<ul><li>0</li></ul>Done</li><li>Next</li></ol>', tmp_path,
     )
     assert ctx.document.blocks[0].content.splitlines() == [
-        "12. Start", "  - -2", "    Then stop", "  - 0", "    Done", "13. Next",
+        "12. Start", "    - -2", "", "    Then stop", "    - 0", "", "    Done", "13. Next",
     ]

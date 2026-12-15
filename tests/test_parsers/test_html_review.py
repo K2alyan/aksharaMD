@@ -30,7 +30,9 @@ def parse(tmp_path: Path, markup: str) -> CompilationContext:
 def test_shared_definition_wrappers(tmp_path, definition, expected):
     markup = f"<dl><dt>Alpha</dt><dt>Beta</dt><dd>{definition}</dd></dl>"
     ctx = parse(tmp_path, markup + "<div>noise</div>")
-    assert [b.content for b in ctx.document.blocks] == ["Alpha", "Beta", *expected]
+    assert [b.content for b in ctx.document.blocks] == [
+        "Term - Alpha\nTerm - Beta\nDefinition - " + " ".join(expected)
+    ]
 
 
 @pytest.mark.parametrize("levels", [_MAX_DEPTH, _MAX_DEPTH + 1, 1050])
@@ -89,9 +91,9 @@ def test_grouped_terms_and_deep_values_remain_visible(tmp_path):
     ctx = parse(tmp_path, "<dl><div><dt>A</dt><dt>B</dt><dd>-12 mg</dd></div>"
                 f"<div><dt>C</dt><dd>Before{value}After</dd></div></dl>")
     assert [b.content for b in ctx.document.blocks] == [
-        "A", "B", "-12 mg", "C", "Before", "23 mg recovery dose", "After",
+        "Term - A\nTerm - B\nDefinition - -12 mg", "Term - C\nDefinition - Before 23 mg recovery dose After",
     ]
-    assert [i.code for i in ctx.validation.issues] == ["W_HTML_DEFINITION_DEPTH"]
+    assert [i.code for i in ctx.validation.issues] == ["W_HTML_DEFINITION_GROUP", "W_HTML_DEFINITION_DEPTH"]
 
 
 @pytest.mark.parametrize("rows", [

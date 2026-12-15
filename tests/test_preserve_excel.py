@@ -27,4 +27,5 @@ def test_streaming_understated_dimension_preserves_observed_cells(tmp_path, monk
     assert (table.row_count, table.column_count) == (4, 4)
     assert len(table.cells) == 16
     assert table.cells[-1].raw_value == -23.75
-    assert table.metadata["omitted_rows"] == 0
+    assert table.metadata["omitted_rows"] is None
+    assert table.metadata["omitted_rows_basis"] == "unknown"

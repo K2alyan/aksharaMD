@@ -58,8 +58,7 @@ def split_table_into_ranges(
     Single-row groups that exceed the token budget are emitted with
     oversize=True rather than dropped or split further.
     """
-    header_rows = sorted(table.header_rows) if table.header_rows else [0]
-    last_header = header_rows[-1]
+    last_header = -1 if table.metadata.get("xlsx_label_value") else max(table.header_rows or [0])
     body_rows = [r for r in range(table.row_count) if r > last_header]
 
     if not body_rows:
@@ -134,7 +133,7 @@ def make_table_chunk_meta(
         "table_block_id": block.id,
         "row_start": row_start,
         "row_end": row_end,
-        "header_rows": list(td.header_rows) if td.header_rows else [0],
+        "header_rows": [] if td.metadata.get("xlsx_label_value") else list(td.header_rows or [0]),
     }
 
     if td.extraction_method is not None:

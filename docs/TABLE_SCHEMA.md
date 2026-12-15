@@ -74,9 +74,23 @@ strategy within that format:
 Native HTML tables use explicit source rows. A row span ends at its row
 group boundary. Zero spans the remaining rows of that group. The parser
 does not invent implied rows. When cells overlap or an effective span
-exceeds 50 rows or columns, the parser retains visible text as a paragraph
+exceeds 50 rows or columns, the parser retains nonempty visible text as a paragraph
 with `table_span_fallback` metadata. The document reports
 `W_HTML_TABLE_SPAN`. The fallback has no grid or inferred cell relationships.
+
+The same fallback applies to unsupported row wrappers and grids wider than
+1,024 columns or larger than 100,000 rectangular positions, including blanks.
+Nested tables inside cells contribute text only.
+
+Simple definition pairs, including explicit div groups, use key/value entries.
+For shared, empty or incomplete groups, the parser keeps each group in one
+labeled text block and reports W_HTML_DEFINITION_GROUP. The marker [empty]
+represents an empty member. Inner formatting can be lost. List markers
+preserve literal source order. W_HTML_LIST_RENDERING flags cases where
+Markdown can change indentation, numbering, signs or continuation ownership.
+W_HTML_LIST_TEXT reports text-only fallback for content outside list items.
+Chunk token targets and over_budget describe size only. They do not certify
+completeness. Consult document warnings for omissions and preview limits.
 
 ## Formula handling (XLSX only)
 
@@ -88,7 +102,9 @@ a dual load:
 
 `TableCell.formula` holds the expression when available. The display uses
 the cached value, including zero, or falls back to the expression with
-`W_XLSX_FORMULA_NO_VALUE`. The parser does not calculate or verify results.
+`W_XLSX_FORMULA_NO_VALUE`. The preview clips both cached and fallback displays after 80 characters,
+adding an ellipsis and W_XLSX_CELL_LIMIT. The stored formula remains intact.
+The parser does not calculate or verify results.
 `W_XLSX_FORMULA_UNAVAILABLE` reports incomplete expression access.
 
 For ordinary tables with non-default number formats, a separate read-only
@@ -112,6 +128,18 @@ formulas are not extracted and `span_detection` is `"unsupported"`.
 Streaming XLSX emits one `W_XLSX_STREAMING_LIMIT` notice per workbook.
 It describes a mode limitation even when the workbook contains no formulas.
 An empty display in this mode can mean a missing cached result.
+
+For apparent two-column label/value data promoted to a table to retain
+formulas, the first pair is data. The table has no semantic headers. A blank
+Markdown header keeps the first pair out of repeated headers in split chunks.
+When formulas cannot be read, compact entries may show the label and an
+empty value. Compact entries carry no number formats. A unit present only in
+a format string may be absent from display, retrieval text and checksums.
+
+Streaming inspects one additional row within the first 20 columns without
+exporting it. A missing or contradicted extent sets omitted_rows to null
+and omitted_rows_basis to unknown. Otherwise streaming counts are declared
+estimates, not measured totals. Gaps beyond the probe can hide further data.
 
 ## Known limitations
 
