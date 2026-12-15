@@ -91,6 +91,13 @@ the cached value, including zero, or falls back to the expression with
 `W_XLSX_FORMULA_NO_VALUE`. The parser does not calculate or verify results.
 `W_XLSX_FORMULA_UNAVAILABLE` reports incomplete expression access.
 
+For ordinary tables with non-default number formats, a separate read-only
+pass checks the original style references within the preview. The parser
+omits codes it cannot confirm and emits `W_XLSX_NUMBER_FORMAT_UNAVAILABLE`
+once per affected sheet. A verified reference does not establish the intended
+unit or validate the workbook's displayed results. Format strings may contain
+literal text. This check cannot reverse prior type conversions by the reader.
+
 Array formulas store their expression at the anchor cell. Excel data table
 definitions provide no expression string, so `formula` stays null and
 `W_XLSX_FORMULA_DATA_TABLE` counts the visible definitions per sheet.

@@ -150,6 +150,30 @@ def _xlsx_cells_to_kv_group(cells: list, sheet_name: str) -> KeyValueGroup | Non
 
 # ── XLSX ──────────────────────────────────────────────────────────────────────
 
+def _check_table_formats(cells: list[TableCell], reference) -> bool:
+    """Keep only codes confirmed at the same source coordinate."""
+    pending = {(c.row, c.column): c for c in cells if c.number_format}
+    if reference is not None and pending:
+        try:
+            height = max(r for r, _ in pending) + 1
+            width = max(c for _, c in pending) + 1
+            for row in reference.iter_rows(max_row=height, max_col=width):
+                for item in row:
+                    # Ordinary cells lose the original style index. Negative
+                    # indices can otherwise select an unrelated style.
+                    if getattr(item, "_style_id", -1) < 0:
+                        continue
+                    key = (item.row - 1, item.column - 1)
+                    if key in pending and pending[key].number_format == item.number_format:
+                        del pending[key]
+        except Exception:
+            # A truncated or malformed reference leaves remaining codes unverified.
+            pass
+    for cell in pending.values():
+        cell.number_format = None
+    return not pending
+
+
 class XlsxParser(ParserPlugin):
     name = "xlsx_parser"
     supported_types = ["xlsx", "xlsm", "xltx", "xltm"]
@@ -190,6 +214,8 @@ class XlsxParser(ParserPlugin):
         blocks: list[Block] = []
         idx = 0
 
+        style_book = None
+        style_open_failed = False
         for sheet_number, sheet_name in enumerate(wb.sheetnames, start=1):
             ws = wb[sheet_name]
             ws_f = wb_f[sheet_name] if wb_f is not None else None
@@ -427,6 +453,21 @@ class XlsxParser(ParserPlugin):
                     idx += 1
                     continue  # skip the normal table-block emission for this sheet
 
+            if not read_only and any(c.number_format for c in cells):
+                if style_book is None and not style_open_failed:
+                    try:
+                        style_book = openpyxl.load_workbook(str(path), read_only=True, data_only=True)
+                    except Exception:
+                        style_open_failed = True
+                reference = style_book[sheet_name] if style_book and sheet_name in style_book.sheetnames else None
+                if not _check_table_formats(cells, reference):
+                    ctx.warn(
+                        code="W_XLSX_NUMBER_FORMAT_UNAVAILABLE",
+                        message=f"Sheet {sheet_number} has unverified number formats that were omitted.",
+                        source=str(path),
+                        metadata={"parser": self.name, "sheet_number": sheet_number, "warning_maturity": "candidate"},
+                    )
+
             # Omitted row count from worksheet metadata
             actual_max = worksheet_rows or rows_added
             omitted = max(0, actual_max - rows_added)
@@ -457,6 +498,8 @@ class XlsxParser(ParserPlugin):
                 ))
                 idx += 1
 
+        if style_book is not None:
+            style_book.close()
         if wb_f is not None:
             wb_f.close()
         wb.close()
