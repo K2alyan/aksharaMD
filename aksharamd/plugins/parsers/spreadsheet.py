@@ -10,6 +10,7 @@ from ...context import CompilationContext
 from ...models.block import Block, BlockType, ExtractionConfidence
 from ...models.document import Document
 from ...models.table import ExtractionMethod, TableCell, TableData
+from ...utils import single_line
 from ..base import ParserPlugin
 from ..registry import register_parser
 
@@ -23,7 +24,7 @@ _CELL_TEXT_MAX = 80
 
 
 def _trunc(s: str) -> str:
-    s = str(s).replace("\n", " ").strip()
+    s = single_line(str(s)).strip()
     return s[:_CELL_TEXT_MAX] + "…" if len(s) > _CELL_TEXT_MAX else s
 
 
@@ -188,12 +189,20 @@ class XlsxParser(ParserPlugin):
         from openpyxl.worksheet.formula import ArrayFormula, DataTableFormula
 
         path = Path(ctx.source)
-        file_size = path.stat().st_size
-        read_only = file_size > _XLSX_LARGE_FILE_BYTES
-
+        # All ordinary views must refer to identical bytes. With no
+        # compiler snapshot, probe one bounded stream and rewind it for
+        # large files rather than allocating a second full-size buffer.
         try:
-            # Primary load: cached values for display text
-            wb = openpyxl.load_workbook(handles.enter_context(path.open("rb")), read_only=read_only, data_only=True)
+            snapshot = ctx.raw_source_bytes
+            if snapshot is None:
+                stream = handles.enter_context(path.open("rb"))
+                snapshot = stream.read(_XLSX_LARGE_FILE_BYTES + 1)
+                stream.seek(0)
+            else:
+                stream = handles.enter_context(io.BytesIO(snapshot))
+            read_only = len(snapshot) > _XLSX_LARGE_FILE_BYTES
+            primary = stream if read_only else handles.enter_context(io.BytesIO(snapshot))
+            wb = openpyxl.load_workbook(primary, read_only=read_only, data_only=True)
         except Exception:
             ctx.error("XLSX_PARSE_ERROR", "Workbook could not be opened.")
             return ctx
@@ -203,7 +212,7 @@ class XlsxParser(ParserPlugin):
         wb_f = None
         if not read_only:
             try:
-                wb_f = openpyxl.load_workbook(handles.enter_context(path.open("rb")), read_only=False, data_only=False)
+                wb_f = openpyxl.load_workbook(handles.enter_context(io.BytesIO(snapshot)), read_only=False, data_only=False)
                 handles.callback(wb_f.close)
             except Exception:
                 wb_f = None
@@ -467,6 +476,13 @@ class XlsxParser(ParserPlugin):
 
             # openpyxl may synthesize A1 even for a pristine worksheet.
             # Keep the sheet heading and any evidence-bearing blank cells.
+            if not cells and (extent_uncertain or limits):
+                blocks.append(Block(
+                    type=BlockType.PARAGRAPH,
+                    content="*(No values in the preview. The full sheet extent is unverified.)*",
+                    index=idx,
+                ))
+                idx += 1
             if not cells or (not read_only and not limits and not formula_read_failed and not format_read_failed
                              and len(cells) == 1 and cells[0].raw_value is None
                              and cells[0].data_type == "n" and not cells[0].number_format
@@ -495,7 +511,7 @@ class XlsxParser(ParserPlugin):
                 if style_book is None and not style_open_failed:
                     try:
                         style_book = openpyxl.load_workbook(
-                            handles.enter_context(path.open("rb")), read_only=True, data_only=True,
+                            handles.enter_context(io.BytesIO(snapshot)), read_only=True, data_only=True,
                         )
                         handles.callback(style_book.close)
                     except Exception:
@@ -503,6 +519,14 @@ class XlsxParser(ParserPlugin):
                 reference = style_book[sheet_name] if style_book and sheet_name in style_book.sheetnames else None
                 if not _check_table_formats(cells, reference):
                     format_read_failed = True
+                if any(c.number_format for c in cells):
+                    ctx.warn(
+                        code="W_XLSX_TABLE_FORMAT",
+                        message=f"Sheet {sheet_number} renders raw values without display formats. "
+                                "Units or scaling present only in formats may be absent.",
+                        source=str(path),
+                        metadata={"parser": self.name, "sheet_number": sheet_number, "warning_maturity": "candidate"},
+                    )
             if format_read_failed:
                 ctx.warn(
                     code="W_XLSX_NUMBER_FORMAT_UNAVAILABLE",
@@ -578,8 +602,8 @@ class XlsParser(ParserPlugin):
         path = Path(ctx.source)
         try:
             wb = xlrd.open_workbook(str(path))
-        except Exception as e:
-            ctx.error("XLS_PARSE_ERROR", str(e))
+        except Exception:
+            ctx.error("XLS_PARSE_ERROR", "Legacy workbook could not be read.")
             return ctx
 
         blocks: list[Block] = []
@@ -667,8 +691,8 @@ class CsvParser(ParserPlugin):
                     preview.append(record)
                 else:
                     omitted += 1
-        except Exception as e:
-            ctx.error("CSV_PARSE_ERROR", str(e))
+        except Exception:
+            ctx.error("CSV_PARSE_ERROR", "Delimited text could not be read.")
             return ctx
 
         if not preview:

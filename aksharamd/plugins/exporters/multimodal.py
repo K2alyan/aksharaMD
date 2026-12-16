@@ -5,6 +5,7 @@ import base64
 from ...models.asset import Asset
 from ...models.block import Block, BlockType
 from ...models.document import Document
+from .markdown import image_label
 
 _MAX_IMAGES = 20  # hard cap per document to prevent runaway token usage
 
@@ -54,7 +55,7 @@ def build_multimodal_content(doc: Document) -> list[dict]:
             if not asset_id or not isinstance(asset_id, str):
                 label = block.content or block.metadata.get("src", "")
                 if label:
-                    text_parts.append(f"[Image: {label}]")
+                    text_parts.append(f"[Image: {image_label(label)}]")
                 continue
             asset = asset_map.get(asset_id)
 
@@ -71,11 +72,11 @@ def build_multimodal_content(doc: Document) -> list[dict]:
                 })
                 images_included += 1
                 if block.content:
-                    text_parts.append(f"*{block.content}*")
+                    text_parts.append(f"*{image_label(block.content)}*")
             else:
                 label = block.content or block.metadata.get("src", "")
                 if label:
-                    text_parts.append(f"[Image: {label}]")
+                    text_parts.append(f"[Image: {image_label(label)}]")
         else:
             md = _block_to_md(block)
             if md:

@@ -5,10 +5,10 @@ import logging
 from ...context import CompilationContext
 from ...models.block import Block, BlockType, ExtractionConfidence
 from ...models.chunk import Chunk
-from ...utils import count_tokens
+from ...utils import count_tokens, single_line
 from ..base import ChunkerPlugin
 from ..registry import register_plugin
-from .table_splitter import iter_table_chunks, make_table_chunk_meta
+from .table_splitter import RepetitionBudget, iter_table_chunks, make_table_chunk_meta
 
 logger = logging.getLogger(__name__)
 
@@ -30,12 +30,9 @@ def conf_summary_for_block(block: Block) -> dict:
 
 
 def _block_to_markdown(block: Block) -> str:
-    if block.type == BlockType.HEADING:
-        prefix = "#" * (block.level or 1)
-        return f"{prefix} {block.content}"
-    elif block.type == BlockType.CODE_BLOCK:
-        lang = block.language or ""
-        return f"```{lang}\n{block.content}\n```"
+    if block.type in (BlockType.HEADING, BlockType.CODE_BLOCK, BlockType.IMAGE):
+        from ..exporters.markdown import _block_to_md
+        return _block_to_md(block)
     elif block.type == BlockType.TABLE:
         return block.content
     elif block.type == BlockType.KEY_VALUE_GROUP:
@@ -47,8 +44,6 @@ def _block_to_markdown(block: Block) -> str:
     elif block.type == BlockType.ADMONITION:
         kind = block.metadata.get("admonition_type", "note").upper()
         return f"> **{kind}**: {block.content}"
-    elif block.type == BlockType.IMAGE:
-        return f"![{block.content}]"
     else:
         return block.content
 
@@ -77,6 +72,15 @@ class SemanticChunker(ChunkerPlugin):
         blocks = ctx.document.blocks
         chunks: list[Chunk] = []
         chunk_index = 0
+        budget = RepetitionBudget()
+
+        def append_chunk(chunk: Chunk) -> None:
+            if chunk.heading and not budget.reserve(len(chunk.heading)):
+                chunk.heading = None
+                chunk.metadata["heading_context_omitted"] = True
+            chunk.compute_id()
+            chunks.append(chunk)
+
 
         current_blocks: list[Block] = []
         current_heading: str | None = None
@@ -85,7 +89,7 @@ class SemanticChunker(ChunkerPlugin):
         doc_id = ctx.document.document_id if ctx.document else ""
 
         def flush(
-            blocks_to_flush: list[Block], heading: str | None
+            blocks_to_flush: list[Block], heading: str | None, *, carry: bool = False
         ) -> tuple[list[Block], int]:
             nonlocal chunk_index
             if not blocks_to_flush:
@@ -114,22 +118,26 @@ class SemanticChunker(ChunkerPlugin):
                 page_end=max(pages) if pages else None,
                 confidence_summary=conf_summary,
             )
-            chunk.compute_id()
-            chunks.append(chunk)
+            append_chunk(chunk)
             chunk_index += 1
 
             # Carry the tail of this chunk into the next as overlap context.
             # Overlap is block-granular: walk backwards collecting whole blocks
             # until overlap_tokens budget is reached.
-            if self.overlap_tokens > 0:
+            if carry and self.overlap_tokens > 0:
                 tail: list[Block] = []
                 tail_tokens = 0
                 for block in reversed(blocks_to_flush):
-                    bt = count_tokens(_block_to_markdown(block))
+                    rendered = _block_to_markdown(block)
+                    bt = max(1, count_tokens(rendered))
                     if tail_tokens + bt > self.overlap_tokens:
                         break
-                    tail.insert(0, block)
+                    if not budget.reserve(len(rendered) + 2):
+                        chunk.metadata["overlap_limited"] = True
+                        break
+                    tail.append(block)
                     tail_tokens += bt
+                tail.reverse()
                 return tail, tail_tokens
             return [], 0
 
@@ -141,7 +149,7 @@ class SemanticChunker(ChunkerPlugin):
                     flush(current_blocks, current_heading)
                     current_blocks = []
                     current_tokens = 0
-                current_heading = block.content
+                current_heading = single_line(block.content)
                 current_blocks.append(block)
                 current_tokens += count_tokens(_block_to_markdown(block))
             elif block.type == BlockType.TABLE and block.table_data is not None:
@@ -151,7 +159,7 @@ class SemanticChunker(ChunkerPlugin):
                     flush(current_blocks, current_heading)
                     current_blocks = []
                     current_tokens = 0
-                for plan, content in iter_table_chunks(block.table_data, self.max_tokens):
+                for plan, content in iter_table_chunks(block.table_data, self.max_tokens, budget=budget):
                     token_count = count_tokens(content)
                     pages = [block.page] if block.page is not None else []
                     conf_entry = conf_summary_for_block(block)
@@ -171,8 +179,7 @@ class SemanticChunker(ChunkerPlugin):
                             chunk_budget_tokens=self.max_tokens,
                         ),
                     )
-                    chunk.compute_id()
-                    chunks.append(chunk)
+                    append_chunk(chunk)
                     chunk_index += 1
             elif block.type == BlockType.KEY_VALUE_GROUP and block.key_value_group is not None:
                 # Flush preceding mixed-content blocks first
@@ -222,14 +229,13 @@ class SemanticChunker(ChunkerPlugin):
                     confidence_summary=conf_entry,
                     metadata=kv_meta,
                 )
-                chunk.compute_id()
-                chunks.append(chunk)
+                append_chunk(chunk)
                 chunk_index += 1
             else:
                 block_tokens = count_tokens(_block_to_markdown(block))
                 if current_tokens + block_tokens > self.max_tokens and current_tokens >= self.min_tokens:
                     # Token budget exceeded mid-section — carry overlap into next chunk.
-                    overlap_blocks, overlap_token_count = flush(current_blocks, current_heading)
+                    overlap_blocks, overlap_token_count = flush(current_blocks, current_heading, carry=True)
                     current_blocks = list(overlap_blocks) + [block]
                     current_tokens = overlap_token_count + block_tokens
                 else:

@@ -3,12 +3,12 @@ from __future__ import annotations
 from functools import cached_property
 
 from ..models.table import ExtractionMethod, TableData
-from ..utils import escape_tag_openers
+from ..utils import escape_tag_openers, literal_line
 
 
 def _caption(table: TableData) -> str:
     if table.extraction_method == ExtractionMethod.HTML_NATIVE and table.caption:
-        return escape_tag_openers(table.caption) + "\n\n"
+        return literal_line(table.caption) + "\n\n"
     return ""
 
 
@@ -18,7 +18,7 @@ def render_table_markdown(table: TableData) -> str:
     Policy:
     - Rows ordered by row index (ascending).
     - Columns ordered by column index (ascending).
-    - A promoted XLSX label/value sheet gets a blank Markdown header.
+    - Headerless HTML or a promoted XLSX label/value sheet gets a blank Markdown header.
     - Other tables use a separator after row 0.
       When header_detection='none', the semantic truth (header_rows=[]) is preserved
       in table_data; the separator is a compatibility artifact for valid GFM.
@@ -31,7 +31,7 @@ def render_table_markdown(table: TableData) -> str:
     if table.row_count == 0 or table.column_count == 0:
         return ""
 
-    if table.metadata.get("xlsx_label_value"):
+    if table.metadata.get("xlsx_label_value") or table.extraction_method == ExtractionMethod.HTML_NATIVE:
         return render_row_range(table, 0, table.row_count - 1)
 
     # Build display grid: (row, col) -> rendered text
@@ -54,6 +54,15 @@ def render_table_markdown(table: TableData) -> str:
     return _caption(table) + "\n".join(lines)
 
 
+def repeated_headers(table: TableData) -> list[int]:
+    """Keep legacy row-zero inference outside formats with explicit semantics."""
+    if table.metadata.get("xlsx_label_value"):
+        return []
+    if table.extraction_method == ExtractionMethod.HTML_NATIVE:
+        return sorted(table.header_rows)
+    return sorted(table.header_rows) or [0]
+
+
 def render_blank_header(table: TableData) -> str:
     """Structural header for label/value tables, shared with the range planner."""
     return "\n".join("| " + " | ".join([value] * table.column_count) + " |" for value in ("", "---"))
@@ -63,7 +72,7 @@ def render_row_range(table: TableData, row_start: int, row_end: int) -> str:
     """Render a row range [row_start, row_end] inclusive.
 
     Body-only ranges (row_start > last header row) get header rows prepended
-    automatically, with the separator emitted after the last header row.
+    automatically. GFM HTML output puts its separator after the first header.
     Used by the table-aware chunker to render table sub-ranges for embedding.
     """
     return TableRowRenderer(table).render(row_start, row_end)
@@ -74,8 +83,13 @@ class TableRowRenderer:
 
     def __init__(self, table: TableData) -> None:
         self.table = table
-        self.header_rows = [] if table.metadata.get("xlsx_label_value") else sorted(table.header_rows) or [0]
+        self.header_rows = repeated_headers(table)
         self.last_header = self.header_rows[-1] if self.header_rows else -1
+
+    def prefix(self) -> str:
+        if self.header_rows:
+            return self.render(0, self.last_header)
+        return _caption(self.table) + render_blank_header(self.table)
 
     @cached_property
     def _grid(self) -> dict[tuple[int, int], str]:
@@ -97,10 +111,11 @@ class TableRowRenderer:
         lines: list[str] = []
         if not self.header_rows:
             lines.append(render_blank_header(self.table))
+        separator = 0 if self.header_rows and self.table.extraction_method == ExtractionMethod.HTML_NATIVE else last_header
         for r in rows:
             row_parts = [grid.get((r, c), " ") for c in range(width)]
             lines.append("| " + " | ".join(row_parts) + " |")
-            if r == last_header:
+            if r == separator:
                 lines.append("| " + " | ".join(["---"] * width) + " |")
 
         return _caption(self.table) + "\n".join(lines)

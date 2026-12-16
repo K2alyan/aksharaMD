@@ -6,11 +6,24 @@ from typing import NamedTuple
 
 from ...models.block import Block
 from ...models.table import TableData
-from ...renderers.table_markdown import TableRowRenderer, render_blank_header
+from ...renderers.table_markdown import TableRowRenderer, repeated_headers
 from ...utils import count_tokens
 
 # Bound the aggregate cost of even an oversized or repeated multi-row header.
 _MAX_REPEATED_HEADER_CHARS = 8_000_000
+
+
+class RepetitionBudget:
+    """One per document. Charge before reproducing optional context."""
+
+    def __init__(self) -> None:
+        self.remaining = _MAX_REPEATED_HEADER_CHARS
+
+    def reserve(self, chars: int) -> bool:
+        if chars > self.remaining:
+            return False
+        self.remaining -= chars
+        return True
 
 
 class TableRangePlan(NamedTuple):
@@ -65,14 +78,18 @@ def split_table_into_ranges(
     return _plan_ranges(TableRowRenderer(table), max_tokens)
 
 
-def iter_table_chunks(table: TableData, max_tokens: int) -> Iterator[tuple[TableRangePlan, str]]:
+def iter_table_chunks(
+    table: TableData, max_tokens: int, *, budget: RepetitionBudget | None = None,
+) -> Iterator[tuple[TableRangePlan, str]]:
     """Use one display grid for both planning and emitting a table's chunks."""
     renderer = TableRowRenderer(table)
-    for plan in _plan_ranges(renderer, max_tokens):
+    for plan in _plan_ranges(renderer, max_tokens, budget):
         yield plan, renderer.render(plan.row_start, plan.row_end)
 
 
-def _plan_ranges(renderer: TableRowRenderer, max_tokens: int) -> list[TableRangePlan]:
+def _plan_ranges(
+    renderer: TableRowRenderer, max_tokens: int, budget: RepetitionBudget | None = None,
+) -> list[TableRangePlan]:
     table = renderer.table
     last_header = renderer.last_header
     body_rows = [r for r in range(table.row_count) if r > last_header]
@@ -81,16 +98,22 @@ def _plan_ranges(renderer: TableRowRenderer, max_tokens: int) -> list[TableRange
         return [TableRangePlan(0, table.row_count - 1)]
 
     # Fast path: whole table fits
-    if count_tokens(renderer.render(0, table.row_count - 1)) <= max_tokens:
+    whole = renderer.render(0, table.row_count - 1)
+    if count_tokens(whole) <= max_tokens:
         return [TableRangePlan(0, table.row_count - 1)]
 
     # Compute header cost once (header rows + separator line)
-    header_md = render_blank_header(table) if last_header < 0 else renderer.render(0, last_header)
-    if len(body_rows) > 1 and len(header_md) * len(body_rows) > _MAX_REPEATED_HEADER_CHARS:
-        # Emit once, keeping the source rows and letting the final budget check
-        # disclose the intact oversized table without claiming a single bad row.
-        return [TableRangePlan(0, table.row_count - 1)]
+    header_md = renderer.prefix()
     header_tokens = count_tokens(header_md)
+    # Planning also constructs a slice per row. Bound that work even when
+    # many individually small tables occur together. Include the caption.
+    cost = len(header_md) * len(body_rows)
+    if len(body_rows) > 1 and (
+        cost > 4 * len(whole)
+        or (table.caption and header_tokens >= max_tokens)
+        or not (budget or RepetitionBudget()).reserve(cost)
+    ):
+        return [TableRangePlan(0, table.row_count - 1)]
 
     # Per-body-row incremental token cost
     row_costs: dict[int, int] = {}
@@ -106,7 +129,9 @@ def _plan_ranges(renderer: TableRowRenderer, max_tokens: int) -> list[TableRange
     def _flush_group() -> None:
         is_single = len(group_body_rows) == 1
         row_cost = accumulated_body_tokens  # equals row_costs[group_body_rows[0]] when single
-        oversize = is_single and (header_tokens + row_cost > max_tokens)
+        oversize = is_single and (header_tokens + row_cost > max_tokens) and not (
+            table.caption and header_tokens >= max_tokens and row_cost <= max_tokens
+        )
         estimated = header_tokens + accumulated_body_tokens if oversize else 0
         ranges.append(TableRangePlan(
             group_start,
@@ -153,7 +178,7 @@ def make_table_chunk_meta(
         "table_block_id": block.id,
         "row_start": row_start,
         "row_end": row_end,
-        "header_rows": [] if td.metadata.get("xlsx_label_value") else list(td.header_rows or [0]),
+        "header_rows": repeated_headers(td),
     }
 
     if td.extraction_method is not None:

@@ -14,7 +14,7 @@ from ...models.asset import Asset
 from ...models.block import Block, BlockType, ExtractionConfidence
 from ...models.document import Document
 from ...models.table import ExtractionMethod, TableCell, TableData
-from ...utils import escape_tag_openers
+from ...utils import escape_tag_openers, literal_line, single_line
 from ..base import ParserPlugin
 from ..registry import register_parser
 
@@ -24,21 +24,35 @@ if TYPE_CHECKING:
 _MAX_LOCAL_IMAGE_BYTES = 5 * 1024 * 1024  # 5 MB cap for local images
 
 
-def _extract_image_bytes(src: str, source_path: Path | None) -> bytes | None:
-    if not src:
+_MAX_IMAGE_ATTEMPTS = 20
+_MAX_DOCUMENT_IMAGE_BYTES = 20 * 1024 * 1024
+
+
+def _raster_signature(data: bytes) -> bool:
+    return data.startswith((b"\x89PNG\r\n\x1a\n", b"\xff\xd8\xff", b"GIF87a", b"GIF89a", b"II*\0", b"MM\0*")) or (
+        data.startswith(b"RIFF") and data[8:12] == b"WEBP"
+    )
+
+
+def _extract_image_bytes(src: str, source_path: Path | None, *, remaining: int | None = None) -> bytes | None:
+    limit = _MAX_LOCAL_IMAGE_BYTES if remaining is None else min(remaining, _MAX_LOCAL_IMAGE_BYTES)
+    if not src or limit <= 0 or single_line(src) != src or any(ord(c) < 32 for c in src):
         return None
     if src.startswith("data:"):
         try:
+            if len(src) > 4 * ((limit + 2) // 3) + 256:
+                return None
             header, encoded = src.split(",", 1)
             mime = header.split(";")[0].replace("data:", "").lower()
             if not mime.startswith("image/") or mime in ("image/svg+xml",):
                 return None
             # Add padding in case it's missing
             encoded += "=" * (-len(encoded) % 4)
-            return _b64.b64decode(encoded)
+            data = _b64.b64decode(encoded)
+            return data if len(data) <= limit else None
         except Exception:
             return None
-    if src.startswith(("http://", "https://")):
+    if ":" in src or src.startswith(("/", "\\")):
         return None  # don't fetch remote URLs — keeps MCP server lightweight
     if source_path is not None:
         try:
@@ -48,8 +62,9 @@ def _extract_image_bytes(src: str, source_path: Path | None) -> bytes | None:
             if not img_path.is_relative_to(safe_root):
                 return None
             if img_path.exists() and img_path.is_file():
-                data = img_path.read_bytes()
-                return data if len(data) <= _MAX_LOCAL_IMAGE_BYTES else None
+                with img_path.open("rb") as stream:
+                    data = stream.read(limit + 1)
+                return data if len(data) <= limit and _raster_signature(data) else None
         except Exception:
             pass
     return None
@@ -122,16 +137,23 @@ def _html_table_to_tabledata(table: Tag, page: int | None = None) -> TableData |
     # A recovered row outside a section or inside another row cannot be
     # assigned coordinates reliably. Ignore rows owned by nested tables.
     owned = {id(row) for row in all_trs}
-    pending = list(reversed(table.contents))
+    pending = [(node, False) for node in reversed(table.contents)]
     while pending:
-        node = pending.pop()
-        if not isinstance(node, Tag) or node.name == "table":
+        node, in_cell = pending.pop()
+        if _visible_string(node) and not in_cell and node.strip():
+            raise _UnsupportedSpan
+        if not isinstance(node, Tag):
+            continue
+        if node.name == "table":
+            if not in_cell:
+                raise _UnsupportedSpan
             continue
         if node.name == "tr" and id(node) not in owned:
             raise _UnsupportedSpan
         if node.name in {"td", "th"} and id(node.parent) not in owned:
             raise _UnsupportedSpan
-        pending.extend(reversed(node.contents))
+        inside = in_cell or node.name in {"td", "th"} or (node.name == "caption" and node.parent is table)
+        pending.extend((part, inside) for part in reversed(node.contents))
 
     # Grid normalization: track occupied positions for rowspan/colspan
     grid_occupied: dict[tuple[int, int], bool] = {}
@@ -208,20 +230,24 @@ def _html_table_to_tabledata(table: Tag, page: int | None = None) -> TableData |
         header_rows = list(range(thead_row_count))
         header_detection = "native"
     else:
-        # Detect rows where ALL cells are <th>
-        row_cells: dict[int, list[TableCell]] = {}
-        for cell in table_cells:
-            row_cells.setdefault(cell.row, []).append(cell)
-        for r, rcells in sorted(row_cells.items()):
-            if rcells and all(c.is_header for c in rcells):
-                header_rows.append(r)
+        # Repeat only a contiguous prefix of column headers. Section
+        # labels and explicit row headings belong to the body, in order.
+        for r, row in enumerate(all_trs):
+            cells = row.find_all(["th", "td"], recursive=False)
+            if not cells or any(c.name != "th" or str(c.get("scope", "")).lower() in
+                                {"row", "rowgroup"} for c in cells):
+                break
+            header_rows.append(r)
         if header_rows:
             header_detection = "native"
 
     if not header_rows:
         header_detection = "unknown"
 
-    caption = table.find("caption", recursive=False)
+    captions = table.find_all("caption", recursive=False)
+    if len(captions) > 1:
+        raise _UnsupportedSpan
+    caption = captions[0] if captions else None
     return TableData(
         caption=_inline_text(caption) if isinstance(caption, Tag) else None,
         row_count=row_count,
@@ -259,8 +285,7 @@ def _has_unowned_list_text(element: Tag) -> bool:
 
 def _list_text(text: str) -> str:
     """Preserve sign characters that would otherwise become list markers."""
-    text = escape_tag_openers(text)
-    return "\\" + text if re.match(r"^[+-](?:\s|$)", text) else text
+    return literal_line(text)
 
 
 def _list_fallback(element: Tag) -> str:
@@ -305,7 +330,7 @@ def _text_and_blocks(element: Tag, block_names: set[str], *, list_lines: bool = 
             parts.append(node)
         elif isinstance(node, Tag) and node.name not in _SKIP_TAGS:
             if node.name in block_names and (
-                node.name not in {"ul", "ol"} or node.find("li", recursive=False)
+                block_names != {"ul", "ol"} or node.find("li", recursive=False)
             ):
                 if text := " ".join("".join(parts).split()):
                     yield text
@@ -314,9 +339,14 @@ def _text_and_blocks(element: Tag, block_names: set[str], *, list_lines: bool = 
                 continue
             if node.name == "img":
                 alt = node.get("alt")
-                parts.append(f" {alt or '[image]'} ")
+                if alt != "":
+                    parts.append(f" {alt or '[image]'} ")
                 continue
-            if node.name in {"sup", "sub"}:
+            if node.name in {"s", "strike", "del", "ins"}:
+                annotation = "inserted" if node.name == "ins" else "deleted"
+                parts.append(f" [{annotation}: ")
+                pending.append("] ")
+            elif node.name in {"sup", "sub"}:
                 parts.append("^(" if node.name == "sup" else "_(")
                 pending.append(")")
             elif node.name not in _INLINE_TAGS and node.name not in {"span", "label", "code"}:
@@ -413,7 +443,7 @@ def _compact_pairs(groups: list[list[Tag | str]], page: int | None) -> KeyValueG
             return None
         if term.name != "dt" or definition.name != "dd":
             return None
-        if term.find(["dl", "img"]) or definition.find(["dl", "img"]):
+        if term.find(_STRUCTURAL_TAGS) or definition.find(_STRUCTURAL_TAGS):
             return None
         key = _inline_text(term)
         value = _inline_text(definition)
@@ -435,6 +465,7 @@ def _compact_pairs(groups: list[list[Tag | str]], page: int | None) -> KeyValueG
 _INLINE_TAGS = {
     "a", "em", "strong", "b", "i", "u", "s", "cite", "abbr",
     "time", "mark", "sup", "sub", "small", "kbd", "var",
+    "bdi", "bdo", "big", "tt", "font", "dfn", "samp", "data", "q", "wbr",
 }
 
 # All tags that carry block-level structure (used for leaf-container detection)
@@ -484,8 +515,9 @@ def _definition_groups(dl: Tag, *, grouped: bool = False) -> Iterator[list[Tag |
                 group.append(item)
             elif item.name == "img":
                 alt = item.get("alt")
-                group.append(alt.strip() if isinstance(alt, str) and alt.strip() else "[image]")
-            elif item.get_text(strip=True) or item.find("img"):
+                if alt != "":
+                    group.append(alt.strip() if isinstance(alt, str) and alt.strip() else "[image]")
+            elif item.contents and (next(item.stripped_strings, "") or item.find("img")):
                 group.append(item)
         elif _visible_string(item) and item.strip():
             group.append(item.strip())
@@ -511,20 +543,33 @@ def _walk(
     if depth > _MAX_DEPTH:
         text = _inline_text(element)
         if text:
+            text = literal_line(text)
             flag = "definition_depth_limited" if in_definition else "html_depth_limited"
             blocks.append(Block(type=BlockType.PARAGRAPH, content=text, index=idx[0], metadata={flag: True}))
             idx[0] += 1
         return
-    # Shared and incomplete definitions can mix inline runs and blocks.
-    children = (
-        _text_and_blocks(element, _BLOCK_TAGS - {"span", "label"})
-        if in_definition else element.children
-    )
+    # Preserve mixed inline runs either side of a structural child.
+    names = _BLOCK_TAGS - {"span", "label"}
+    if not in_definition:
+        names |= {"head", "title"}
+        # A standalone code sample may be fenced. Inline code can be part
+        # of a measurement, including the digits between its sign and unit.
+        if all(isinstance(n, Tag) and n.name in names | {"code"} or
+               isinstance(n, NavigableString) and not n.strip() for n in element.contents):
+            names.add("code")
+    # Preserve short labels and units on either side of values. An
+    # isolated layout wrapper after a definition group can still be noise.
+    grouped = sum(
+        (isinstance(n, Tag) and n.name in _BLOCK_TAGS and n.name != "dl")
+        or (_visible_string(n) and bool(str(n).strip()))
+        for n in element.contents
+    ) > 1
+    children = _text_and_blocks(element, names)
     for child in children:
         if isinstance(child, NavigableString):
             continue
         if isinstance(child, str):
-            blocks.append(Block(type=BlockType.PARAGRAPH, content=child, index=idx[0]))
+            blocks.append(Block(type=BlockType.PARAGRAPH, content=literal_line(child), index=idx[0]))
             idx[0] += 1
             continue
         if not isinstance(child, Tag):
@@ -532,12 +577,12 @@ def _walk(
 
         tag = (child.name or "").lower()
 
-        if tag in _SKIP_TAGS:
+        if tag in _SKIP_TAGS or tag in {"head", "title"}:
             continue
 
         # ── Headings ───────────────────────────────────────────────────────────
         if tag in _HEADING_TAGS:
-            text = child.get_text(strip=True)
+            text = escape_tag_openers(_inline_text(child))
             if text:
                 blocks.append(Block(
                     type=BlockType.HEADING,
@@ -549,7 +594,7 @@ def _walk(
 
         # ── Paragraphs ─────────────────────────────────────────────────────────
         elif tag == "p":
-            text = _inline_text(child)
+            text = literal_line(_inline_text(child))
             if text:
                 blocks.append(Block(
                     type=BlockType.PARAGRAPH,
@@ -597,7 +642,7 @@ def _walk(
             except _UnsupportedSpan:
                 table_data = None
             if table_data is None:
-                text = _inline_text(child)
+                text = literal_line(_inline_text(child))
                 if text:
                     blocks.append(Block(
                         type=BlockType.PARAGRAPH, content=text,
@@ -619,10 +664,11 @@ def _walk(
                 continue
             lines, flattened = _list_to_lines(child, ordered=(tag == "ol"))
             literal_only = (
-                child.has_attr("reversed") or child.has_attr("type")
+                (tag == "ol" and len(lines) < len(child.find_all("li", recursive=False)))
+                or child.has_attr("reversed") or child.has_attr("type")
                 or child.find(["ol", "ul"]) is not None or child.find("li", value=True) is not None
                 or any(re.match(
-                    r"^(?:-\d+\.|\d{10,}\.|(?:-|\d+\.)\s+(?:>|\\[+-]|(?:[-+*]|#{1,6}|\d{1,9}[.)])(?:\s|$)|[-*_]{3,}))",
+                    r"^(?:-\d+\.|\d{10,}\.|(?:-|\d+\.)\s+(?:\\|\d{1,9}\\[.)]))",
                     line,
                 ) for line in lines)
             )
@@ -640,7 +686,7 @@ def _walk(
 
         # ── Blockquotes / Admonitions ──────────────────────────────────────────
         elif tag == "blockquote":
-            text = _inline_text(child)
+            text = literal_line(_inline_text(child))
             if text:
                 # Detect admonition by CSS class (MkDocs, Sphinx, Python-Markdown)
                 css: list[str] = []
@@ -679,16 +725,25 @@ def _walk(
         # ── Images ─────────────────────────────────────────────────────────────
         elif tag == "img":
             _src_raw = child.get("src", "")
-            _alt_raw = child.get("alt", "")
-            src: str = _src_raw if isinstance(_src_raw, str) else ""
-            alt: str | None = _alt_raw if isinstance(_alt_raw, str) else None
+            _alt_raw = child.get("alt")
+            src = _src_raw if isinstance(_src_raw, str) else ""
+            alt = single_line(_alt_raw) if isinstance(_alt_raw, str) else None
             if in_definition:
+                if alt == "":
+                    continue
                 # A flattened definition cannot carry an asset reference.
                 blocks.append(Block(type=BlockType.PARAGRAPH, content=alt or "[image]", index=idx[0]))
                 idx[0] += 1
             elif src or alt:
                 asset_id = f"img_{idx[0]}"
-                img_bytes = _extract_image_bytes(src, source_path)
+                img_bytes = None
+                if len(assets) < _MAX_IMAGE_ATTEMPTS:
+                    used = sum(len(a.image_bytes or b"") for a in assets)
+                    img_bytes = _extract_image_bytes(src, source_path, remaining=_MAX_DOCUMENT_IMAGE_BYTES - used)
+                if src.lstrip()[:5].lower() == "data:":
+                    src = "[embedded image]"
+                else:
+                    src = single_line(src)
                 assets.append(Asset(
                     id=asset_id,
                     type="image",
@@ -712,7 +767,7 @@ def _walk(
         # ── Definition lists → KeyValueGroup ───────────────────────────────────
         elif tag == "dl":
             if _misnested_roles(child):
-                text = _inline_text(child)
+                text = literal_line(_inline_text(child))
                 if text:
                     blocks.append(Block(type=BlockType.PARAGRAPH, content=text,
                                         index=idx[0], metadata={"definition_group": True}))
@@ -767,8 +822,8 @@ def _walk(
                 _walk(child, blocks, assets, idx, depth + 1, source_path, in_definition=definition)
             else:
                 # Leaf container: only text + inline tags — emit full text directly
-                text = _inline_text(child)
-                if text and len(text) > 15:
+                text = literal_line(_inline_text(child))
+                if text and (grouped or len(text) > 15 or any(c.isnumeric() for c in text)):
                     blocks.append(Block(
                         type=BlockType.PARAGRAPH,
                         content=text,
@@ -810,9 +865,9 @@ class HTMLParser(ParserPlugin):
             ("html_depth_limited", "W_HTML_DEPTH",
              "Deeply nested content was reduced to text without inferred structure."),
             ("definition_group", "W_HTML_DEFINITION_GROUP",
-             "Complex definitions use text. Ambiguous roles or inner formatting may be lost."),
+             "Definition text may lose roles or layout, including when optional end tags are omitted."),
             ("list_text_fallback", "W_HTML_LIST_TEXT",
-             "List content outside items was retained as text without inferred numbering."),
+             "List boundaries were uncertain, possibly from omitted end tags. Text was retained without numbering."),
             ("literal_list_markers", "W_HTML_LIST_RENDERING",
              "Literal list markers may render with different numbering, nesting or continuation ownership."),
         ):
@@ -823,7 +878,7 @@ class HTMLParser(ParserPlugin):
             ctx.warn(
                 code="W_HTML_TABLE_SPAN",
                 message="A table had unsupported rows, conflicting spans or exceeded grid limits. "
-                        "Only text was retained. Cell relationships are unavailable.",
+                        "Only text was retained. Omitted end tags can cause this. Cell relationships are unavailable.",
                 source=str(path),
                 metadata={"parser": self.name, "warning_maturity": "candidate"},
             )

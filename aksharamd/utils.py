@@ -4,13 +4,28 @@ from __future__ import annotations
 import re as _re
 
 
+def single_line(text: str) -> str:
+    """Keep a scalar label or value inside its original record."""
+    return " ".join(text.splitlines()).replace("\t", " ")
+
+
+def literal_line(text: str) -> str:
+    """Do not let a source line introduce a Markdown block or consume a comparator."""
+    line = escape_tag_openers(single_line(text)).strip()
+    if _re.match(r"^(?:>|#{1,6}(?:\s|$)|[+*-](?:\s|$)|[-=*_]{2,}|=$|_(?: *_){2,} *$|\||:?-+:?(?= *\|)|~~~|`{3})", line):
+        return "\\" + line
+    return _re.sub(r"^([0-9]{1,9})([.)])(?=\s|$)", r"\1\\\2", line)
+
+
 def escape_tag_openers(text: str) -> str:
     """Keep literal tag-shaped units visible when Markdown allows inline HTML."""
+    # Match the cleaner before checking for active tag delimiters.
+    text = _re.sub(r"[\u200b\u200c\u200d\ufeff\u00ad]", "", text)
     if "<" not in text:
         return text
     # A nested renderer may already have escaped the opener. Only a run
     # of even length leaves it active. Anchor before the entire slash run.
-    return _re.sub(r"(?<!\\)((?:\\\\)*)<(?=/?[a-zA-Z][\w-]*(?:\s[^<>]*|/?)>)", r"\1\\<", text)
+    return _re.sub(r"(?<!\\)((?:\\\\)*)<(?=[!?]|/?[a-zA-Z][\w-]*(?:\s[^<>]*|/?)>)", r"\1\\<", text)
 
 
 # ── Token counting ─────────────────────────────────────────────────────────────

@@ -6,15 +6,20 @@ from pathlib import Path
 from ...context import CompilationContext
 from ...models.block import Block, BlockType
 from ...models.document import Document
+from ...utils import escape_tag_openers, single_line
 from ..base import ExporterPlugin
 from ..registry import register_plugin
 
 
+def image_label(label: str) -> str:
+    return escape_tag_openers(single_line(label).replace("\\", "\\\\")).replace("[", r"\[").replace("]", r"\]")
+
+
 def _block_to_md(block: Block) -> str:
     if block.type == BlockType.HEADING:
-        return f"{'#' * (block.level or 1)} {block.content}"
+        return f"{'#' * (block.level or 1)} {escape_tag_openers(single_line(block.content))}"
     elif block.type == BlockType.CODE_BLOCK:
-        lang = block.language or ""
+        lang = single_line(block.language or "").replace("`", "")
         longest = max((len(run) for run in re.findall(r"`+", block.content)), default=0)
         fence = "`" * max(3, longest + 1)
         newline = "" if block.content.endswith("\n") else "\n"
@@ -33,7 +38,7 @@ def _block_to_md(block: Block) -> str:
         return "\n".join([f"> **{kind}**:", ">", *[f"> {line}" for line in lines]])
     elif block.type == BlockType.IMAGE:
         label = block.content or block.metadata.get("src", "Image")
-        return f"![{label}]"
+        return f"![{image_label(label)}]"
     elif block.type == BlockType.PAGE_BREAK:
         return "---"
     else:

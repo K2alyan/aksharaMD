@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 from ..models.key_value import KeyValueGroup
-from ..utils import escape_tag_openers
+from ..utils import escape_tag_openers, single_line
 
 
 def render_key_value_group(group: KeyValueGroup) -> str:
@@ -25,7 +25,7 @@ def render_key_value_group(group: KeyValueGroup) -> str:
     lines: list[str] = []
 
     if group.title:
-        lines.append(f"#### {group.title}")
+        lines.append(f"#### {_escape_md(group.title)}")
         lines.append("")
 
     # Detect whether this group has repeated keys (multiple records)
@@ -61,7 +61,7 @@ def render_key_value_tsv(group: KeyValueGroup) -> str:
     lines: list[str] = []
 
     if group.title:
-        lines.append(f"[{group.title}]")
+        lines.append(f"[{single_line(group.title)}]")
 
     seen_keys: set[str] = set()
     has_repeated_keys = False
@@ -78,13 +78,13 @@ def render_key_value_tsv(group: KeyValueGroup) -> str:
                 lines.append("")
             lines.append(f"[Record {i}]")
             for entry in record:
-                key = entry.key.replace("\t", " ")
-                val = entry.value.replace("\t", " ").replace("\n", " ")
+                key = single_line(entry.key)
+                val = single_line(entry.value)
                 lines.append(f"{key}\t{val}")
     else:
         for entry in group.entries:
-            key = entry.key.replace("\t", " ")
-            val = entry.value.replace("\t", " ").replace("\n", " ")
+            key = single_line(entry.key)
+            val = single_line(entry.value)
             lines.append(f"{key}\t{val}")
 
     return "\n".join(lines)
@@ -113,4 +113,5 @@ def _split_into_records(entries) -> list[list]:
 
 def _escape_md(text: str) -> str:
     """Escape minimal Markdown special chars in key/value text."""
-    return escape_tag_openers(text.replace("\\", "\\\\").replace("|", "\\|"))
+    escaped = single_line(text).replace("\\", "\\\\").replace("|", "\\|")
+    return escape_tag_openers(escaped.replace("**", r"\*\*").replace("__", r"\_\_"))
