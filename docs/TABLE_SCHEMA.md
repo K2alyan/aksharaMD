@@ -234,3 +234,8 @@ estimates, not measured totals. Gaps beyond the probe can hide further data.
   resources in viewers. Script joiners and soft hyphens are preserved as
   characters, without asserting their visual interpretation.
 - **PPTX, ODF**: these parsers have not yet been migrated to the structured model.
+
+HTML table chunking keeps connected vertical spans together. When repeated
+context or an indivisible group cannot fit, the table may remain over budget.
+Worksheet names longer than 31 characters stay in the document but are
+omitted from repeated table chunk metadata (`sheet_name_omitted`).

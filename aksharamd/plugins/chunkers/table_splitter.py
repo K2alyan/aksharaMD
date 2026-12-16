@@ -106,8 +106,23 @@ def _html_ranges(
     groups = []
     start = first
     cost = prefix_tokens
-    for row, line in enumerate(lines, first):
-        tokens = count_tokens("\n" + line)
+    # Connected row spans must travel together, even when successive
+    # labels in different columns overlap by just one row.
+    ends: dict[int, int] = {}
+    for cell in renderer.table.cells:
+        if cell.row_span > 1:
+            end = cell.row + cell.row_span - 1
+            if cell.row < first <= end or end >= renderer.table.row_count:
+                return None
+            ends[cell.row] = max(ends.get(cell.row, cell.row), end)
+    cursor = first
+    while cursor < renderer.table.row_count:
+        row = last = cursor
+        tokens = 0
+        while cursor <= last:
+            last = max(last, ends.get(cursor, cursor))
+            tokens += count_tokens("\n" + lines[cursor - first])
+            cursor += 1
         if row > start and cost + tokens > max_tokens:
             groups.append((start, row - 1))
             if len(groups) >= capacity:
@@ -151,6 +166,9 @@ def _plan_ranges(
     # Compute header cost once (header rows + separator line)
     header_md = renderer.prefix()
     header_tokens = count_tokens(header_md)
+    if (table.extraction_method == ExtractionMethod.HTML_NATIVE
+            and header_tokens >= max_tokens and any(c.row_span > 1 for c in table.cells)):
+        return [TableRangePlan(0, table.row_count - 1)]
     if (table.extraction_method == ExtractionMethod.HTML_NATIVE
             and len(body_rows) > 1 and header_tokens < max_tokens):
         plans = _html_ranges(renderer, whole, header_md, header_tokens, max_tokens,
@@ -244,6 +262,9 @@ def make_table_chunk_meta(
     # Sheet/slide provenance (XLSX, PPTX)
     blk_meta = block.metadata or {}
     for key in ("sheet", "slide"):
+        if key == "sheet" and isinstance(blk_meta.get(key), str) and len(blk_meta[key]) > 31:
+            meta["sheet_name_omitted"] = True
+            continue
         if key in blk_meta:
             meta[key] = blk_meta[key]
 
