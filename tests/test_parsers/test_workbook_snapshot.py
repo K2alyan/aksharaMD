@@ -118,3 +118,35 @@ def test_parse_errors_hide_raw_bytes(tmp_path, monkeypatch, suffix):
     parser = spreadsheet.XlsParser() if suffix == "xls" else spreadsheet.CsvParser()
     ctx = parser.execute(CompilationContext(source=str(path)))
     assert ctx.validation.errors and "TESTDATA" not in ctx.validation.model_dump_json()
+
+
+def test_quoted_fields_keep_literal_tabs_until_tsv_export(tmp_path):
+    from aksharamd.renderers.table_markdown import render_table_tsv
+
+    path = tmp_path / "test.tsv"
+    path.write_bytes(b'ID\tNote\nA\t"mg\tper L"\n')
+    ctx = spreadsheet.CsvParser().execute(CompilationContext(source=str(path)))
+    table = next(b.table_data for b in ctx.document.blocks if b.table_data)
+    assert table.cells[-1].text == "mg\tper L"
+    assert render_table_tsv(table).splitlines() == ["ID\tNote", "A\tmg per L"]
+
+
+@pytest.mark.parametrize("size", [254, 255, 503])
+def test_shared_formats_bounded_in_table_output(tmp_path, size):
+    book = openpyxl.Workbook()
+    path = tmp_path / "shared.xlsx"
+    fmt = '0"' + "X" * (size - 3) + '"'
+    for row in range(1, 7):
+        book.active.cell(row, 3, row).number_format = fmt
+    book.save(path)
+    book.close()
+    ctx = read(path)
+    table = next(b.table_data for b in ctx.document.blocks if b.table_data)
+    values = [c for c in table.cells if c.column == 2]
+    assert [c.raw_value for c in values] == list(range(1, 7))
+    assert all(c.number_format == (fmt if size == 254 else None) for c in values)
+    assert ("X" * 200 in ctx.document.model_dump_json()) == (size == 254)
+    assert "X" * 200 not in ctx.validation.model_dump_json()
+    assert [i.code for i in ctx.validation.issues] == [
+        "W_XLSX_TABLE_FORMAT" if size == 254 else "W_XLSX_NUMBER_FORMAT_UNAVAILABLE"
+    ]

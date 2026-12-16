@@ -229,3 +229,23 @@ def test_caption_budget_includes_blank_header(tmp_path):
     chunk, = ctx.chunks
     assert chunk.content.count("5 mg") == 20 and chunk.content.count("scientific") == 32
     assert chunk.metadata["over_budget"] and "oversize_row" not in chunk.metadata
+
+
+@pytest.mark.parametrize("limit,expected", [(5, 0), (6, 1), (11, 1), (12, 2)])
+def test_document_grid_budget(tmp_path, monkeypatch, limit, expected):
+    monkeypatch.setattr(html, "_MAX_DOCUMENT_SLOTS", limit)
+    table = '<table><tr><td colspan="3">Dose</td></tr><tr><td>5 mg</td></tr></table>'
+    ctx, outputs = views(tmp_path, "<section>" + table + "</section><div>" + table + "</div>")
+    assert sum(bool(b.table_data) for b in ctx.document.blocks) == expected
+    assert ("W_HTML_TABLE_SPAN" in ctx.manifest.warning_codes) == (expected < 2)
+    assert all(doc.text.count("5 mg") == 2 for doc in outputs)
+
+
+def test_embedded_asset_screening(tmp_path):
+    import base64
+
+    for data, accepted in [(b"unrelated", False), (b"\x89PNG\r\n\x1a\n" + bytes(8), True)]:
+        token = base64.b64encode(data).decode("ascii")
+        ctx, docs = views(tmp_path, f'<img alt="Dose" src="data:image/png;base64,{token}">')
+        assert bool(ctx.document.assets[0].image_bytes) is accepted
+        assert all(token not in doc.text and "Dose" in doc.text for doc in docs)

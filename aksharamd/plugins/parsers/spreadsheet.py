@@ -4,13 +4,12 @@ import csv as _csv
 import io
 from contextlib import ExitStack
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, BinaryIO
 
 from ...context import CompilationContext
 from ...models.block import Block, BlockType, ExtractionConfidence
 from ...models.document import Document
 from ...models.table import ExtractionMethod, TableCell, TableData
-from ...utils import single_line
 from ..base import ParserPlugin
 from ..registry import register_parser
 
@@ -21,10 +20,11 @@ _MAX_ROWS_PER_SHEET = 500
 _MAX_COLS = 20
 _XLSX_LARGE_FILE_BYTES = 10 * 1024 * 1024
 _CELL_TEXT_MAX = 80
+_MAX_FORMAT_CHARS = 254
 
 
 def _trunc(s: str) -> str:
-    s = single_line(str(s)).strip()
+    s = " ".join(str(s).splitlines()).strip()
     return s[:_CELL_TEXT_MAX] + "…" if len(s) > _CELL_TEXT_MAX else s
 
 
@@ -193,6 +193,7 @@ class XlsxParser(ParserPlugin):
         # compiler snapshot, probe one bounded stream and rewind it for
         # large files rather than allocating a second full-size buffer.
         try:
+            stream: BinaryIO
             snapshot = ctx.raw_source_bytes
             if snapshot is None:
                 stream = handles.enter_context(path.open("rb"))
@@ -362,7 +363,10 @@ class XlsxParser(ParserPlugin):
                             try:
                                 nf = fc.number_format
                                 if nf and nf != 'General':
-                                    number_format = nf
+                                    if len(nf) <= _MAX_FORMAT_CHARS:
+                                        number_format = nf
+                                    else:
+                                        format_read_failed = True
                             except Exception:
                                 format_read_failed = True
 

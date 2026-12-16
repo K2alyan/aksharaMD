@@ -106,13 +106,23 @@ def _read_file(path: Path) -> str:
 # Bound the rendered rectangle too: sparse rows still allocate a dense display.
 _MAX_GRID_COLUMNS = 1024
 _MAX_GRID_SLOTS = 100_000
+_MAX_DOCUMENT_SLOTS = 2_000_000
+
+
+class _GridBudget:
+    """Charge expanded area before constructing a dense table display."""
+
+    def __init__(self) -> None:
+        self.remaining = _MAX_DOCUMENT_SLOTS
 
 
 class _UnsupportedSpan(ValueError):
     """A bounded, non-overlapping grid cannot represent the source cells."""
 
 
-def _html_table_to_tabledata(table: Tag, page: int | None = None) -> TableData | None:
+def _html_table_to_tabledata(
+    table: Tag, page: int | None = None, *, budget: _GridBudget | None = None,
+) -> TableData | None:
     """Parse an HTML <table> into TableData with rowspan/colspan normalization."""
     # Only direct rows belong to this grid. Nested tables contribute text
     # inside their parent cell, never additional rows or headers.
@@ -192,7 +202,8 @@ def _html_table_to_tabledata(table: Tag, page: int | None = None) -> TableData |
             rowspan = min(max(1, rowspan or remaining), remaining)
             width = c_idx + colspan
             if (colspan > 50 or rowspan > 50 or width > _MAX_GRID_COLUMNS
-                    or width * row_count > _MAX_GRID_SLOTS):
+                    or width * row_count > _MAX_GRID_SLOTS
+                    or (budget is not None and width * row_count > budget.remaining)):
                 raise _UnsupportedSpan
 
             cell_text = _inline_text(cell_tag)
@@ -234,7 +245,7 @@ def _html_table_to_tabledata(table: Tag, page: int | None = None) -> TableData |
         # labels and explicit row headings belong to the body, in order.
         for r, row in enumerate(all_trs):
             cells = row.find_all(["th", "td"], recursive=False)
-            if not cells or any(c.name != "th" or str(c.get("scope", "")).lower() in
+            if not cells or any(not isinstance(c, Tag) or c.name != "th" or str(c.get("scope", "")).lower() in
                                 {"row", "rowgroup"} for c in cells):
                 break
             header_rows.append(r)
@@ -517,7 +528,7 @@ def _definition_groups(dl: Tag, *, grouped: bool = False) -> Iterator[list[Tag |
                 alt = item.get("alt")
                 if alt != "":
                     group.append(alt.strip() if isinstance(alt, str) and alt.strip() else "[image]")
-            elif item.contents and (next(item.stripped_strings, "") or item.find("img")):
+            elif item.contents and (any(item.stripped_strings) or item.find("img") is not None):
                 group.append(item)
         elif _visible_string(item) and item.strip():
             group.append(item.strip())
@@ -533,6 +544,7 @@ def _walk(
     depth: int = 0,
     source_path: Path | None = None,
     in_definition: bool = False,
+    *, budget: _GridBudget | None = None,
 ) -> None:
     """
     Recursive traversal that processes direct children one at a time.
@@ -540,6 +552,8 @@ def _walk(
     preventing the double-emit bug from body.descendants.
     Container tags (div, section, article, …) are transparent: we recurse through them.
     """
+    if budget is None:
+        budget = _GridBudget()
     if depth > _MAX_DEPTH:
         text = _inline_text(element)
         if text:
@@ -638,7 +652,7 @@ def _walk(
         # ── Tables ─────────────────────────────────────────────────────────────
         elif tag == "table":
             try:
-                table_data = _html_table_to_tabledata(child)
+                table_data = _html_table_to_tabledata(child, budget=budget)
             except _UnsupportedSpan:
                 table_data = None
             if table_data is None:
@@ -650,6 +664,7 @@ def _walk(
                     ))
                     idx[0] += 1
                 continue
+            budget.remaining -= table_data.row_count * table_data.column_count
             blocks.append(Block.from_table(table_data, index=idx[0]))
             idx[0] += 1
 
@@ -740,6 +755,8 @@ def _walk(
                 if len(assets) < _MAX_IMAGE_ATTEMPTS:
                     used = sum(len(a.image_bytes or b"") for a in assets)
                     img_bytes = _extract_image_bytes(src, source_path, remaining=_MAX_DOCUMENT_IMAGE_BYTES - used)
+                if img_bytes and not _raster_signature(img_bytes):
+                    img_bytes = None
                 if src.lstrip()[:5].lower() == "data:":
                     src = "[embedded image]"
                 else:
@@ -794,7 +811,7 @@ def _walk(
                         fragments: list[Block] = []
                         role = "Content"
                         if isinstance(member, Tag):
-                            _walk(member, fragments, assets, [0], depth + 1, source_path, in_definition=True)
+                            _walk(member, fragments, assets, [0], depth + 1, source_path, in_definition=True, budget=budget)
                             role = {"dt": "Term", "dd": "Definition"}.get(member.name, "Content")
                             text = " ".join(b.content for b in fragments if b.content)
                         else:
@@ -819,7 +836,7 @@ def _walk(
                 continue
             definition = in_definition or tag in {"dt", "dd"}
             if definition or _has_block_children(child):
-                _walk(child, blocks, assets, idx, depth + 1, source_path, in_definition=definition)
+                _walk(child, blocks, assets, idx, depth + 1, source_path, in_definition=definition, budget=budget)
             else:
                 # Leaf container: only text + inline tags — emit full text directly
                 text = literal_line(_inline_text(child))
@@ -830,6 +847,48 @@ def _walk(
                         index=idx[0],
                     ))
                     idx[0] += 1
+
+
+def _report_html_fallbacks(ctx: CompilationContext, blocks: list[Block], parser_name: str) -> None:
+    """Report shared traversal losses in the originating parser's context."""
+    for flag, code, message in (
+        ("html_depth_limited", "W_HTML_DEPTH",
+         "Deeply nested content was reduced to text without inferred structure."),
+        ("definition_group", "W_HTML_DEFINITION_GROUP",
+         "Definition text may lose roles or layout, including when optional end tags are omitted."),
+        ("list_text_fallback", "W_HTML_LIST_TEXT",
+         "List boundaries were uncertain, possibly from omitted end tags. Text was retained without numbering."),
+        ("literal_list_markers", "W_HTML_LIST_RENDERING",
+         "Literal list markers may render with different numbering, nesting or continuation ownership."),
+    ):
+        if any(b.metadata.get(flag) for b in blocks):
+            ctx.warn(code=code, message=message, source=ctx.source,
+                     metadata={"parser": parser_name, "warning_maturity": "candidate"})
+    if any(b.metadata.get("table_span_fallback") for b in blocks):
+        ctx.warn(
+            code="W_HTML_TABLE_SPAN",
+            message="A table had unsupported rows, conflicting spans or exceeded grid limits. "
+                    "Only text was retained. Omitted end tags can cause this. Cell relationships are unavailable.",
+            source=ctx.source,
+            metadata={"parser": parser_name, "warning_maturity": "candidate"},
+        )
+    if any(b.metadata.get("definition_depth_limited") for b in blocks):
+        ctx.warn(
+            code="W_HTML_DEFINITION_DEPTH",
+            message="Deeply nested definition content was reduced to text. Inner structure may be lost.",
+            source=ctx.source,
+            metadata={"parser": parser_name, "warning_maturity": "candidate"},
+        )
+    if any(b.metadata.get("list_depth_limited") for b in blocks):
+        ctx.warn(
+            code="W_HTML_LIST_DEPTH",
+            message=(
+                f"List nesting beyond {_MAX_DEPTH} levels or {_MAX_LIST_INDENT} columns was reduced to text. "
+                "Deeper numbering and hierarchy may be lost."
+            ),
+            source=ctx.source,
+            metadata={"parser": parser_name, "depth_limit": _MAX_DEPTH, "warning_maturity": "candidate"},
+        )
 
 
 class HTMLParser(ParserPlugin):
@@ -860,45 +919,8 @@ class HTMLParser(ParserPlugin):
 
         _body = soup.find("body") or soup
         body: Tag = _body if isinstance(_body, Tag) else soup
-        _walk(body, blocks, assets, idx, source_path=path)
-        for flag, code, message in (
-            ("html_depth_limited", "W_HTML_DEPTH",
-             "Deeply nested content was reduced to text without inferred structure."),
-            ("definition_group", "W_HTML_DEFINITION_GROUP",
-             "Definition text may lose roles or layout, including when optional end tags are omitted."),
-            ("list_text_fallback", "W_HTML_LIST_TEXT",
-             "List boundaries were uncertain, possibly from omitted end tags. Text was retained without numbering."),
-            ("literal_list_markers", "W_HTML_LIST_RENDERING",
-             "Literal list markers may render with different numbering, nesting or continuation ownership."),
-        ):
-            if any(b.metadata.get(flag) for b in blocks):
-                ctx.warn(code=code, message=message, source=str(path),
-                         metadata={"parser": self.name, "warning_maturity": "candidate"})
-        if any(b.metadata.get("table_span_fallback") for b in blocks):
-            ctx.warn(
-                code="W_HTML_TABLE_SPAN",
-                message="A table had unsupported rows, conflicting spans or exceeded grid limits. "
-                        "Only text was retained. Omitted end tags can cause this. Cell relationships are unavailable.",
-                source=str(path),
-                metadata={"parser": self.name, "warning_maturity": "candidate"},
-            )
-        if any(b.metadata.get("definition_depth_limited") for b in blocks):
-            ctx.warn(
-                code="W_HTML_DEFINITION_DEPTH",
-                message="Deeply nested definition content was reduced to text. Inner structure may be lost.",
-                source=str(path),
-                metadata={"parser": self.name, "warning_maturity": "candidate"},
-            )
-        if any(b.metadata.get("list_depth_limited") for b in blocks):
-            ctx.warn(
-                code="W_HTML_LIST_DEPTH",
-                message=(
-                    f"List nesting beyond {_MAX_DEPTH} levels or {_MAX_LIST_INDENT} columns was reduced to text. "
-                    "Deeper numbering and hierarchy may be lost."
-                ),
-                source=str(path),
-                metadata={"parser": self.name, "depth_limit": _MAX_DEPTH, "warning_maturity": "candidate"},
-            )
+        _walk(body, blocks, assets, idx, source_path=None if ctx.safe_mode else path)
+        _report_html_fallbacks(ctx, blocks, self.name)
 
         doc = Document(
             source=str(path),

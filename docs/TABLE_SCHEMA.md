@@ -80,6 +80,8 @@ with `table_span_fallback` metadata. The document reports
 
 The same fallback applies to unsupported row wrappers and grids wider than
 1,024 columns or larger than 100,000 rectangular positions, including blanks.
+Across one HTML document the grids share 2,000,000 positions, including
+grids inside definition groups. A table that cannot fit uses text fallback.
 Nested tables inside cells contribute text only. Native HTML captions travel
 with the table and repeat with its chunks. Recovered cells outside an owned
 row use the text fallback. Hidden attributes, CSS and shadow DOM visibility
@@ -102,12 +104,42 @@ indent columns, W_HTML_LIST_DEPTH reports reduction to text.
 Inline HTML in list, cell and definition text preserves adjacent digits.
 Superscripts and subscripts use ^(...) and _(...) as text conventions without
 evaluating expressions. Definition images use alternate text or [image]
-without resolving the image. Malformed lists and definitions can lose their
-hierarchy. Warnings are not a guarantee of browser-equivalent output.
+without resolving the image. An explicitly empty alternative contributes
+no inline text. A missing alternative uses [image], which is also possible
+literal text. Deleted and inserted text uses [deleted: ...] and [inserted: ...]
+to prevent joining old and new measurements. These labels describe markup.
+They cannot establish which measurement is correct. Short isolated layout
+text can still be suppressed. Optional end tags valid in HTML5 can also
+produce a different hierarchy with the Python HTML builder.
 
-The range planner reuses one grid per table. When the header character
-count times the number of body rows exceeds 8,000,000 for a multi-row
-split, the chunker keeps the table intact to bound repeated header work.
+Only leading all-th rows without explicit row scope or an explicit thead
+supply repeated HTML column headings. Later all-th rows remain in place.
+An HTML table without a header uses an empty structural header. Row zero
+stays data. For a multi-row header the GFM separator follows the first row
+and further header rows remain visible. Use structured header_rows for roles.
+
+In safe mode the HTML traversal does not resolve neighboring image files.
+The RST parser also disables raw directives and file insertion in Docutils
+in that mode. Those directives can omit content. Use ordinary RST conversion
+only with trusted inputs. A source dispatched to a code parser can instead
+produce a fenced block without interpreting directives.
+
+Top-level image attachment considers the first 20 assets, up to 5 MiB
+each and 20 MiB combined. A supported raster signature is only a format
+screen. Use isolated input directories containing intended assets only.
+Treat all Markdown, local image references, raw formulas, paths and asset
+bytes as untrusted. Disable raw HTML or sanitize rendered output. Do not
+automatically follow links, evaluate formulas or share private manifests.
+
+The range planner reuses one display grid per table. Splitting shares
+a budget of 8,000,000 characters per document across planned header
+and caption work, chunk heading fields and carried overlap. The planner
+charges the full prefix for each body row before incremental tokenization.
+It keeps the table intact when that estimate exceeds the remaining budget
+or four times the full rendering, or a captioned prefix consumes the token
+target. Optional heading or overlap reductions set heading_context_omitted
+or overlap_limited on the affected chunk. The original source blocks remain.
+The budget covers repeated context, not total output bytes or input expansion.
 Chunk token targets and over_budget describe size only. They do not certify
 completeness. Consult document warnings for omissions and preview limits.
 
@@ -118,12 +150,20 @@ An empty preview does not prove that the entire sheet is empty. Streaming
 cannot distinguish all uncached formulas from blanks. W_XLSX_CHART_SHEET
 reports skipped chart tabs. Compact previews with custom formats report
 W_XLSX_COMPACT_FORMAT because the stored values can omit display-only units
-or scaling. Ordinary merged cells stay on the table path. The structured
+or scaling. W_XLSX_TABLE_FORMAT discloses the same risk for verified
+formats on tables. Codes longer than 254 characters are omitted with
+W_XLSX_NUMBER_FORMAT_UNAVAILABLE. A missing format can itself be a loss of evidence.
+An empty window with unknown extent retains an explicit notice. A fatal
+sheet read fails the workbook to avoid exporting partial results as complete.
+Ordinary merged cells stay on the table path. The structured
 spans are authoritative for the extracted grid. Markdown can show blanks
 under a span, including at a chunk boundary.
 
 For XLSX files up to and including the large-file threshold (10 MiB), the parser performs
-a dual load:
+a dual load from one byte snapshot. Format verification, when needed,
+uses an additional read-only view of that snapshot. The size threshold
+applies to the compressed workbook. It does not limit expanded XML.
+The two ordinary views are
 
 1. `data_only=True` — retrieves cached display values.
 2. `data_only=False` — retrieves expressions and special formula definitions.
