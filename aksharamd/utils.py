@@ -6,7 +6,11 @@ import re as _re
 
 def escape_tag_openers(text: str) -> str:
     """Keep literal tag-shaped units visible when Markdown allows inline HTML."""
-    return _re.sub(r"<(?=/?[a-zA-Z])", r"\\<", text)
+    if "<" not in text:
+        return text
+    # A nested renderer may already have escaped the opener. Only a run
+    # of even length leaves it active. Anchor before the entire slash run.
+    return _re.sub(r"(?<!\\)((?:\\\\)*)<(?=/?[a-zA-Z][\w-]*(?:\s[^<>]*|/?)>)", r"\1\\<", text)
 
 
 # ── Token counting ─────────────────────────────────────────────────────────────

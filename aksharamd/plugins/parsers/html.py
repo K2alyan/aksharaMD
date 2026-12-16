@@ -344,7 +344,7 @@ def _list_to_lines(element: Tag, ordered: bool, depth: int = 0, indent: str = ""
     if depth >= _MAX_DEPTH:
         # BeautifulSoup walks visible descendants without Python recursion.
         text = _inline_text(element)
-        return ([f"{indent}{text}"] if text else []), True
+        return ([f"{indent}{_list_text(text)}"] if text else []), True
     flattened = False
     lines = []
     items = element.find_all("li", recursive=False)

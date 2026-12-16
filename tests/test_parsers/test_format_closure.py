@@ -177,3 +177,25 @@ def test_repeated_header_work_limit(tmp_path, monkeypatch):
     chunk, = SemanticChunker(max_tokens=3).execute(ctx).chunks
     assert chunk.content.count("5 mg") == 12 and chunk.content.count("Large header") == 1
     assert chunk.metadata["over_budget"] and "oversize_row" not in chunk.metadata
+
+
+@pytest.mark.parametrize("inner", [
+    "<ul><li>5 &lt;unit&gt;</li></ul>",
+    "<table><tr><td>5 &lt;unit&gt;</td></tr></table>",
+    r"5 \&lt;unit&gt;",
+])
+def test_nested_unit_escaping_is_idempotent(tmp_path, inner):
+    _, text, chunks, rendered = compile_html(tmp_path, f"<dl><dt>A</dt><dt>B</dt><dd>{inner}</dd></dl>")
+    assert "&lt;unit&gt;" in rendered and "<unit>" not in rendered
+    assert all("&lt;unit>" in view or r"\<unit>" in view for view in (text, chunks))
+
+
+def test_tag_escape_composition_and_comparison_control():
+    from aksharamd.utils import escape_tag_openers
+
+    assert escape_tag_openers("=A1<B1") == "=A1<B1"
+    for count in range(10):
+        sample = "\\" * count + "<unit>"
+        once = escape_tag_openers(sample)
+        assert once == escape_tag_openers(once)
+        assert "&lt;unit&gt;" in MarkdownIt().render(once)
