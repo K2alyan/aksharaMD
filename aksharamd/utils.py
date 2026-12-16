@@ -3,6 +3,12 @@ from __future__ import annotations
 
 import re as _re
 
+
+def escape_tag_openers(text: str) -> str:
+    """Keep literal tag-shaped units visible when Markdown allows inline HTML."""
+    return _re.sub(r"<(?=/?[a-zA-Z])", r"\\<", text)
+
+
 # ── Token counting ─────────────────────────────────────────────────────────────
 
 

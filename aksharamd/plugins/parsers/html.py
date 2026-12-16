@@ -4,16 +4,17 @@ import base64 as _b64
 import re
 from collections.abc import Iterator
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, TypeGuard
 
 import chardet
-from bs4 import BeautifulSoup, CData, NavigableString, Tag
+from bs4 import BeautifulSoup, CData, Comment, NavigableString, Tag
 
 from ...context import CompilationContext
 from ...models.asset import Asset
 from ...models.block import Block, BlockType, ExtractionConfidence
 from ...models.document import Document
 from ...models.table import ExtractionMethod, TableCell, TableData
+from ...utils import escape_tag_openers
 from ..base import ParserPlugin
 from ..registry import register_parser
 
@@ -120,10 +121,17 @@ def _html_table_to_tabledata(table: Tag, page: int | None = None) -> TableData |
         return None
     # A recovered row outside a section or inside another row cannot be
     # assigned coordinates reliably. Ignore rows owned by nested tables.
-    if any(row.parent is not table and (
-        row.parent is None or row.parent.name not in sections or row.parent.parent is not table
-    ) for row in table.find_all("tr") if row.find_parent("table") is table):
-        raise _UnsupportedSpan
+    owned = {id(row) for row in all_trs}
+    pending = list(reversed(table.contents))
+    while pending:
+        node = pending.pop()
+        if not isinstance(node, Tag) or node.name == "table":
+            continue
+        if node.name == "tr" and id(node) not in owned:
+            raise _UnsupportedSpan
+        if node.name in {"td", "th"} and id(node.parent) not in owned:
+            raise _UnsupportedSpan
+        pending.extend(reversed(node.contents))
 
     # Grid normalization: track occupied positions for rowspan/colspan
     grid_occupied: dict[tuple[int, int], bool] = {}
@@ -165,7 +173,7 @@ def _html_table_to_tabledata(table: Tag, page: int | None = None) -> TableData |
                     or width * row_count > _MAX_GRID_SLOTS):
                 raise _UnsupportedSpan
 
-            cell_text = cell_tag.get_text(separator=' ', strip=True)
+            cell_text = _inline_text(cell_tag)
             is_th = cell_tag.name == 'th'
 
             # Mark covered positions
@@ -213,7 +221,9 @@ def _html_table_to_tabledata(table: Tag, page: int | None = None) -> TableData |
     if not header_rows:
         header_detection = "unknown"
 
+    caption = table.find("caption", recursive=False)
     return TableData(
+        caption=_inline_text(caption) if isinstance(caption, Tag) else None,
         row_count=row_count,
         column_count=col_count,
         cells=table_cells,
@@ -225,14 +235,37 @@ def _html_table_to_tabledata(table: Tag, page: int | None = None) -> TableData |
     )
 
 
+def _visible_string(node: object) -> TypeGuard[NavigableString]:
+    """Match the builder's text types exactly, excluding comments and markup."""
+    return type(node) in (NavigableString, CData)
+
+
 def _has_unowned_list_text(element: Tag) -> bool:
-    for node in element.children:
-        if isinstance(node, Tag):
-            if node.name != "li" and node.get_text(strip=True):
+    """Check each node once, even for nested lists without direct items."""
+    pending = [(element, False)]
+    while pending:
+        parent, outside = pending.pop()
+        in_list = parent.name in {"ol", "ul"}
+        for node in parent.children:
+            if isinstance(node, Tag):
+                if node.name == "li" and not in_list:
+                    return True
+                if node.name not in _SKIP_TAGS:
+                    pending.append((node, outside or (in_list and node.name != "li")))
+            elif (outside or in_list) and _visible_string(node) and node.strip():
                 return True
-        elif isinstance(node, NavigableString) and type(node) in (NavigableString, CData) and node.strip():
-            return True
     return False
+
+
+def _list_text(text: str) -> str:
+    """Preserve sign characters that would otherwise become list markers."""
+    text = escape_tag_openers(text)
+    return "\\" + text if re.match(r"^[+-](?:\s|$)", text) else text
+
+
+def _list_fallback(element: Tag) -> str:
+    """Preserve item boundaries without assigning ordinals to stray content."""
+    return "\n".join(_list_text(str(line)) for line in _text_and_blocks(element, set(), list_lines=True))
 
 
 def _list_ordinal(value: object, default: int) -> int:
@@ -244,55 +277,74 @@ def _list_ordinal(value: object, default: int) -> int:
     return default
 
 
-def _text_and_blocks(element: Tag, block_names: set[str]) -> Iterator[str | Tag]:
-    """Keep adjacent text together on each side of a nested block."""
+def _text_and_blocks(element: Tag, block_names: set[str], *, list_lines: bool = False) -> Iterator[str | Tag]:
+    """Preserve inline adjacency while keeping explicit block boundaries."""
+    pending: list[object] = list(reversed(element.contents))
     parts: list[str] = []
-    for child in element.children:
-        if isinstance(child, Tag) and child.name in block_names:
-            if parts:
-                yield " ".join(parts)
+    previous_text = False
+    while pending:
+        node = pending.pop()
+        if _visible_string(node):
+            # Removing a skipped element can leave adjacent source nodes.
+            if previous_text:
+                parts.append(" ")
+            parts.append(str(node))
+            previous_text = True
+            continue
+        previous_text = False
+        if isinstance(node, Comment):
+            continue
+        if list_lines and (node is None or isinstance(node, Tag) and node.name in {"li", "ul", "ol"}):
+            if text := " ".join("".join(parts).split()):
+                yield text
+            parts.clear()
+            if isinstance(node, Tag):
+                pending.append(None)
+                pending.extend(reversed(node.contents))
+        elif isinstance(node, str) and not isinstance(node, NavigableString):
+            parts.append(node)
+        elif isinstance(node, Tag) and node.name not in _SKIP_TAGS:
+            if node.name in block_names and (
+                node.name not in {"ul", "ol"} or node.find("li", recursive=False)
+            ):
+                if text := " ".join("".join(parts).split()):
+                    yield text
                 parts.clear()
-            yield child
-            continue
-        if isinstance(child, Tag):
-            text = child.get_text(separator=" ", strip=True)
-        elif isinstance(child, NavigableString) and type(child) in (NavigableString, CData):
-            text = child.strip()
-        else:
-            continue
-        if text:
-            parts.append(text)
-    if parts:
-        yield " ".join(parts)
+                yield node
+                continue
+            if node.name == "img":
+                alt = node.get("alt")
+                parts.append(f" {alt or '[image]'} ")
+                continue
+            if node.name in {"sup", "sub"}:
+                parts.append("^(" if node.name == "sup" else "_(")
+                pending.append(")")
+            elif node.name not in _INLINE_TAGS and node.name not in {"span", "label", "code"}:
+                parts.append(" ")
+                pending.append(" ")
+            else:
+                # Crossing an inline end tag is not a skipped subtree.
+                pending.append("")
+            pending.extend(reversed(node.contents))
+        elif isinstance(node, NavigableString):
+            parts.append(" ")
+    if text := " ".join("".join(parts).split()):
+        yield text
+
+
+def _inline_text(element: Tag) -> str:
+    return " ".join(str(part) for part in _text_and_blocks(element, set()))
 
 
 def _list_parts(item: Tag) -> Iterator[str | Tag]:
-    """Walk through wrappers, leaving each nested list to its own renderer."""
-    pending = list(reversed(item.contents))
-    words: list[str] = []
-    while pending:
-        child = pending.pop()
-        if isinstance(child, Tag):
-            if child.name in {"ul", "ol"} and child.find("li", recursive=False):
-                if words:
-                    yield " ".join(words)
-                    words.clear()
-                yield child
-            elif child.name not in {"template", "script", "style"}:
-                pending.extend(reversed(child.contents))
-        elif isinstance(child, NavigableString) and type(child) in (NavigableString, CData):
-            # Match BeautifulSoup's visible strings, excluding comments and markup.
-            if text := child.strip():
-                words.append(text)
-    if words:
-        yield " ".join(words)
+    return _text_and_blocks(item, {"ul", "ol"})
 
 
 def _list_to_lines(element: Tag, ordered: bool, depth: int = 0, indent: str = "") -> tuple[list[str], bool]:
     if depth >= _MAX_DEPTH:
         # BeautifulSoup walks visible descendants without Python recursion.
-        text = element.get_text(separator=" ", strip=True)
-        return ([f"{'  ' * depth}{text}"] if text else []), True
+        text = _inline_text(element)
+        return ([f"{indent}{text}"] if text else []), True
     flattened = False
     lines = []
     items = element.find_all("li", recursive=False)
@@ -311,64 +363,63 @@ def _list_to_lines(element: Tag, ordered: bool, depth: int = 0, indent: str = ""
         # Keep a returning paragraph out of the last nested item. Without
         # blank lines Markdown readers accept it as a lazy continuation.
         returns = any(isinstance(p, Tag) for p in parts[:-1])
-        child_indent = indent + " " * (len(prefix) + 1 if returns else 2)
+        # CommonMark follows the content column. Preserve the historical
+        # literal layout for reversed lists that cannot render sequentially.
+        literal = step < 0 and not returns
+        width = 2 if literal or not 0 <= ordinal <= 999_999_999 else len(prefix) + 1
+        child_indent = indent + " " * width
+        # Only truncate if a nested list actually needs this much padding.
+        limit_indent = len(child_indent) > _MAX_LIST_INDENT
+        child_indent = child_indent[:_MAX_LIST_INDENT]
         for part in parts:
             if isinstance(part, Tag):
-                nested, limited = _list_to_lines(part, part.name == "ol", depth + 1, child_indent)
+                nested, limited = _list_to_lines(
+                    part, part.name == "ol", _MAX_DEPTH if limit_indent else depth + 1, child_indent,
+                )
                 flattened |= limited
                 if nested and marker == prefix:
                     lines.append(f"{indent}{prefix}")
-                    marker = " " * len(prefix)
-                elif nested and returns and part.name == "ol":
+                    marker = " " * (width - 1)
+                elif nested and not literal and part.name == "ol":
                     lines.append("")
                 lines.extend(nested)
             else:
                 if marker != prefix:
                     lines.append("")
-                lines.append(f"{indent}{marker} {part}")
-                marker = " " * len(prefix)
+                lines.append(f"{indent}{marker} {_list_text(part)}")
+                marker = " " * (width - 1)
         ordinal += step  # Even an empty item occupies a position.
     return lines, flattened
 
 
+_MAX_LIST_INDENT = 400
 _MAX_DEPTH = 100  # guard against pathologically nested HTML causing RecursionError
 
 
 def _dl_to_key_value_group(dl_tag: Tag, page: int | None) -> KeyValueGroup | None:
-    """Parse a <dl> element into a KeyValueGroup. Returns None if insufficient entries."""
+    return _compact_pairs(list(_definition_groups(dl_tag)), page)
+
+
+def _compact_pairs(groups: list[list[Tag | str]], page: int | None) -> KeyValueGroup | None:
+    """Only compact complete, unambiguous pairs from the same owner."""
     from ...models.key_value import KeyValueEntry, KeyValueGroup
 
-    # A flat key/value list cannot represent shared definitions. Let the
-    # normal walker retain each term and value once in source order.
-    members = [child for child in dl_tag.children if isinstance(child, Tag)]
-    if members and all(child.name == "div" for child in members):
-        pairs = [[t for t in child.children if isinstance(t, Tag)] for child in members]
-        if any([t.name for t in pair] != ["dt", "dd"] for pair in pairs):
-            return None
-        members = [t for pair in pairs for t in pair]
-    tags = [child.name for child in members]
-    if tags != ["dt", "dd"] * (len(tags) // 2):
-        return None
-
     entries = []
-    current_key: str | None = None
-
-    for child in members:
-        tag = (child.name or "").lower()
-        if tag == "dt":
-            current_key = child.get_text(separator=" ", strip=True)
-        elif tag == "dd" and current_key is not None:
-            value = child.get_text(separator=" ", strip=True)
-            # A native definition remains associated with its term regardless of length.
-            if not current_key or not value:
-                return None
-            entries.append(KeyValueEntry(
-                key=current_key,
-                value=value,
-                page=page,
-                confidence="extracted",
-            ))
-            current_key = None
+    for members in groups:
+        if len(members) != 2:
+            return None
+        term, definition = members
+        if not isinstance(term, Tag) or not isinstance(definition, Tag):
+            return None
+        if term.name != "dt" or definition.name != "dd":
+            return None
+        if term.find(["dl", "img"]) or definition.find(["dl", "img"]):
+            return None
+        key = _inline_text(term)
+        value = _inline_text(definition)
+        if not key or not value:
+            return None
+        entries.append(KeyValueEntry(key=key, value=value, page=page, confidence="extracted"))
 
     if len(entries) < 1:
         return None
@@ -394,26 +445,50 @@ def _has_block_children(el: Tag) -> bool:
     return any(isinstance(c, Tag) and c.name in _BLOCK_TAGS for c in el.children)
 
 
-def _definition_groups(dl: Tag) -> Iterator[list[Tag]]:
-    """Keep a run of terms with all following definitions, respecting div boundaries."""
-    group: list[Tag] = []
+def _misnested_roles(dl: Tag) -> bool:
+    """Do not manufacture term labels from the builder's unclosed roles."""
+    pending = [(dl, False)]
+    while pending:
+        parent, in_role = pending.pop()
+        for child in parent.children:
+            if not isinstance(child, Tag) or child.name == "dl":
+                continue
+            role = child.name in {"dt", "dd"}
+            if role and in_role:
+                return True
+            pending.append((child, in_role or role))
+    return False
+
+
+def _definition_groups(dl: Tag, *, grouped: bool = False) -> Iterator[list[Tag | str]]:
+    """Invisible separators never own a value or break a run of definitions."""
+    group: list[Tag | str] = []
+    has_value = False
     for item in dl.children:
-        if not isinstance(item, Tag):
-            continue
-        if item.name == "div":
-            if group:
+        if isinstance(item, Tag):
+            if item.name in _SKIP_TAGS:
+                continue
+            if item.name == "div" and not grouped and item.find(["dt", "dd"], recursive=False):
+                if group:
+                    yield group
+                    group = []
+                    has_value = False
+                yield from _definition_groups(item, grouped=True)
+                continue
+            if item.name == "dt" and has_value:
                 yield group
                 group = []
-            children = [c for c in item.children if isinstance(c, Tag)]
-            if children and all(c.name in {"dt", "dd"} for c in children):
-                yield children
-            elif item.get_text(strip=True):
-                yield [item]
-            continue
-        if group and item.name != "dd" and group[-1].name != "dt":
-            yield group
-            group = []
-        group.append(item)
+                has_value = False
+            if item.name in {"dt", "dd"}:
+                has_value |= item.name == "dd"
+                group.append(item)
+            elif item.name == "img":
+                alt = item.get("alt")
+                group.append(alt.strip() if isinstance(alt, str) and alt.strip() else "[image]")
+            elif item.get_text(strip=True) or item.find("img"):
+                group.append(item)
+        elif _visible_string(item) and item.strip():
+            group.append(item.strip())
     if group:
         yield group
 
@@ -434,14 +509,11 @@ def _walk(
     Container tags (div, section, article, …) are transparent: we recurse through them.
     """
     if depth > _MAX_DEPTH:
-        if in_definition:
-            text = element.get_text(separator=" ", strip=True)
-            if text:
-                blocks.append(Block(
-                    type=BlockType.PARAGRAPH, content=text, index=idx[0],
-                    metadata={"definition_depth_limited": True},
-                ))
-                idx[0] += 1
+        text = _inline_text(element)
+        if text:
+            flag = "definition_depth_limited" if in_definition else "html_depth_limited"
+            blocks.append(Block(type=BlockType.PARAGRAPH, content=text, index=idx[0], metadata={flag: True}))
+            idx[0] += 1
         return
     # Shared and incomplete definitions can mix inline runs and blocks.
     children = (
@@ -477,7 +549,7 @@ def _walk(
 
         # ── Paragraphs ─────────────────────────────────────────────────────────
         elif tag == "p":
-            text = child.get_text(separator=" ", strip=True)
+            text = _inline_text(child)
             if text:
                 blocks.append(Block(
                     type=BlockType.PARAGRAPH,
@@ -525,7 +597,7 @@ def _walk(
             except _UnsupportedSpan:
                 table_data = None
             if table_data is None:
-                text = child.get_text(separator=" ", strip=True)
+                text = _inline_text(child)
                 if text:
                     blocks.append(Block(
                         type=BlockType.PARAGRAPH, content=text,
@@ -538,19 +610,22 @@ def _walk(
 
         # ── Lists ──────────────────────────────────────────────────────────────
         elif tag in ("ul", "ol"):
-            if _has_unowned_list_text(child) or any(
-                _has_unowned_list_text(sub) for sub in child.find_all(["ol", "ul"]) if isinstance(sub, Tag)
-            ):
-                text = child.get_text(separator=" ", strip=True)
+            if _has_unowned_list_text(child):
+                text = _list_fallback(child)
                 if text:
                     blocks.append(Block(type=BlockType.PARAGRAPH, content=text, index=idx[0],
                                         metadata={"list_text_fallback": True}))
                     idx[0] += 1
                 continue
             lines, flattened = _list_to_lines(child, ordered=(tag == "ol"))
-            literal_only = (child.has_attr("reversed") or child.find(["ol", "ul"]) is not None
-                            or child.find("li", value=True) is not None
-                            or any(re.match(r"^\s*(?:-|[+-]?\d+\.)\s+[-+*]\s", line) for line in lines))
+            literal_only = (
+                child.has_attr("reversed") or child.has_attr("type")
+                or child.find(["ol", "ul"]) is not None or child.find("li", value=True) is not None
+                or any(re.match(
+                    r"^(?:-\d+\.|\d{10,}\.|(?:-|\d+\.)\s+(?:>|\\[+-]|(?:[-+*]|#{1,6}|\d{1,9}[.)])(?:\s|$)|[-*_]{3,}))",
+                    line,
+                ) for line in lines)
+            )
             if lines:
                 blocks.append(Block(
                     type=BlockType.LIST,
@@ -565,7 +640,7 @@ def _walk(
 
         # ── Blockquotes / Admonitions ──────────────────────────────────────────
         elif tag == "blockquote":
-            text = child.get_text(separator=" ", strip=True)
+            text = _inline_text(child)
             if text:
                 # Detect admonition by CSS class (MkDocs, Sphinx, Python-Markdown)
                 css: list[str] = []
@@ -607,8 +682,12 @@ def _walk(
             _alt_raw = child.get("alt", "")
             src: str = _src_raw if isinstance(_src_raw, str) else ""
             alt: str | None = _alt_raw if isinstance(_alt_raw, str) else None
-            if src or alt:
-                asset_id = f"definition_img_{len(assets)}" if in_definition else f"img_{idx[0]}"
+            if in_definition:
+                # A flattened definition cannot carry an asset reference.
+                blocks.append(Block(type=BlockType.PARAGRAPH, content=alt or "[image]", index=idx[0]))
+                idx[0] += 1
+            elif src or alt:
+                asset_id = f"img_{idx[0]}"
                 img_bytes = _extract_image_bytes(src, source_path)
                 assets.append(Asset(
                     id=asset_id,
@@ -632,7 +711,15 @@ def _walk(
 
         # ── Definition lists → KeyValueGroup ───────────────────────────────────
         elif tag == "dl":
-            group = _dl_to_key_value_group(child, page=None)
+            if _misnested_roles(child):
+                text = _inline_text(child)
+                if text:
+                    blocks.append(Block(type=BlockType.PARAGRAPH, content=text,
+                                        index=idx[0], metadata={"definition_group": True}))
+                    idx[0] += 1
+                continue
+            groups = list(_definition_groups(child))
+            group = _compact_pairs(groups, page=None)
             if group is not None and len(group.entries) >= 1:
                 kv_block = Block.from_key_value_group(
                     group,
@@ -645,17 +732,28 @@ def _walk(
             else:
                 # A single retrieval unit keeps shared terms together with
                 # their values even when the group exceeds the token target.
-                for members in _definition_groups(child):
+                for members in groups:
                     lines = []
                     flags = {"definition_group": True}
                     for member in members:
                         fragments: list[Block] = []
-                        _walk(member, fragments, assets, [0], depth + 1, source_path, in_definition=True)
-                        role = {"dt": "Term", "dd": "Definition"}.get(member.name, "Content")
-                        text = " ".join(b.content for b in fragments if b.content) or "[empty]"
-                        lines.append(f"{role} - {text}")
+                        role = "Content"
+                        if isinstance(member, Tag):
+                            _walk(member, fragments, assets, [0], depth + 1, source_path, in_definition=True)
+                            role = {"dt": "Term", "dd": "Definition"}.get(member.name, "Content")
+                            text = " ".join(b.content for b in fragments if b.content)
+                        else:
+                            text = member
+                        # A source newline must not manufacture a role or continue a list.
+                        text = " ".join(text.splitlines()).strip()
+                        if text == "[empty]" or text.startswith("Literal - "):
+                            text = "Literal - " + text
+                        if text or role != "Content":
+                            lines.append(f"{role} - {escape_tag_openers(text) or '[empty]'}")
                         for fragment in fragments:
                             flags.update({k: True for k, v in fragment.metadata.items() if v is True})
+                    if not lines:
+                        continue
                     blocks.append(Block(type=BlockType.PARAGRAPH, content="\n".join(lines),
                                         index=idx[0], metadata=flags))
                     idx[0] += 1
@@ -669,7 +767,7 @@ def _walk(
                 _walk(child, blocks, assets, idx, depth + 1, source_path, in_definition=definition)
             else:
                 # Leaf container: only text + inline tags — emit full text directly
-                text = child.get_text(separator=" ", strip=True)
+                text = _inline_text(child)
                 if text and len(text) > 15:
                     blocks.append(Block(
                         type=BlockType.PARAGRAPH,
@@ -709,8 +807,10 @@ class HTMLParser(ParserPlugin):
         body: Tag = _body if isinstance(_body, Tag) else soup
         _walk(body, blocks, assets, idx, source_path=path)
         for flag, code, message in (
+            ("html_depth_limited", "W_HTML_DEPTH",
+             "Deeply nested content was reduced to text without inferred structure."),
             ("definition_group", "W_HTML_DEFINITION_GROUP",
-             "Complex definitions use labeled text. Inner formatting may be lost."),
+             "Complex definitions use text. Ambiguous roles or inner formatting may be lost."),
             ("list_text_fallback", "W_HTML_LIST_TEXT",
              "List content outside items was retained as text without inferred numbering."),
             ("literal_list_markers", "W_HTML_LIST_RENDERING",
@@ -738,7 +838,7 @@ class HTMLParser(ParserPlugin):
             ctx.warn(
                 code="W_HTML_LIST_DEPTH",
                 message=(
-                    f"List nesting beyond {_MAX_DEPTH} levels was reduced to text. "
+                    f"List nesting beyond {_MAX_DEPTH} levels or {_MAX_LIST_INDENT} columns was reduced to text. "
                     "Deeper numbering and hierarchy may be lost."
                 ),
                 source=str(path),

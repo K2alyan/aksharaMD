@@ -1,12 +1,16 @@
 """Greedy row-range splitting for table-aware chunking."""
 from __future__ import annotations
 
+from collections.abc import Iterator
 from typing import NamedTuple
 
 from ...models.block import Block
 from ...models.table import TableData
-from ...renderers.table_markdown import render_row_range
+from ...renderers.table_markdown import TableRowRenderer, render_blank_header
 from ...utils import count_tokens
+
+# Bound the aggregate cost of even an oversized or repeated multi-row header.
+_MAX_REPEATED_HEADER_CHARS = 8_000_000
 
 
 class TableRangePlan(NamedTuple):
@@ -52,30 +56,46 @@ def split_table_into_ranges(
     """Return TableRangePlan list covering all body rows.
 
     The first range starts at 0 (includes the header rows). Subsequent ranges
-    start at their first body row; render_row_range prepends the header when
+    start at their first body row; the renderer prepends the header when
     rendering body-only slices.
 
     Single-row groups that exceed the token budget are emitted with
     oversize=True rather than dropped or split further.
     """
-    last_header = -1 if table.metadata.get("xlsx_label_value") else max(table.header_rows or [0])
+    return _plan_ranges(TableRowRenderer(table), max_tokens)
+
+
+def iter_table_chunks(table: TableData, max_tokens: int) -> Iterator[tuple[TableRangePlan, str]]:
+    """Use one display grid for both planning and emitting a table's chunks."""
+    renderer = TableRowRenderer(table)
+    for plan in _plan_ranges(renderer, max_tokens):
+        yield plan, renderer.render(plan.row_start, plan.row_end)
+
+
+def _plan_ranges(renderer: TableRowRenderer, max_tokens: int) -> list[TableRangePlan]:
+    table = renderer.table
+    last_header = renderer.last_header
     body_rows = [r for r in range(table.row_count) if r > last_header]
 
     if not body_rows:
         return [TableRangePlan(0, table.row_count - 1)]
 
     # Fast path: whole table fits
-    if count_tokens(render_row_range(table, 0, table.row_count - 1)) <= max_tokens:
+    if count_tokens(renderer.render(0, table.row_count - 1)) <= max_tokens:
         return [TableRangePlan(0, table.row_count - 1)]
 
     # Compute header cost once (header rows + separator line)
-    header_md = render_row_range(table, 0, last_header)
+    header_md = render_blank_header(table) if last_header < 0 else renderer.render(0, last_header)
+    if len(body_rows) > 1 and len(header_md) * len(body_rows) > _MAX_REPEATED_HEADER_CHARS:
+        # Emit once, keeping the source rows and letting the final budget check
+        # disclose the intact oversized table without claiming a single bad row.
+        return [TableRangePlan(0, table.row_count - 1)]
     header_tokens = count_tokens(header_md)
 
     # Per-body-row incremental token cost
     row_costs: dict[int, int] = {}
     for r in body_rows:
-        single_slice = render_row_range(table, r, r)
+        single_slice = renderer.render(r, r)
         row_costs[r] = max(1, count_tokens(single_slice) - header_tokens)
 
     ranges: list[TableRangePlan] = []

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from ..models.key_value import KeyValueGroup
+from ..utils import escape_tag_openers
 
 
 def render_key_value_group(group: KeyValueGroup) -> str:
@@ -112,4 +113,4 @@ def _split_into_records(entries) -> list[list]:
 
 def _escape_md(text: str) -> str:
     """Escape minimal Markdown special chars in key/value text."""
-    return text.replace("\\", "\\\\").replace("|", "\\|")
+    return escape_tag_openers(text.replace("\\", "\\\\").replace("|", "\\|"))

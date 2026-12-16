@@ -80,19 +80,47 @@ with `table_span_fallback` metadata. The document reports
 
 The same fallback applies to unsupported row wrappers and grids wider than
 1,024 columns or larger than 100,000 rectangular positions, including blanks.
-Nested tables inside cells contribute text only.
+Nested tables inside cells contribute text only. Native HTML captions travel
+with the table and repeat with its chunks. Recovered cells outside an owned
+row use the text fallback. Hidden attributes, CSS and shadow DOM visibility
+are not evaluated. Skipped template subtrees can include declarative shadow
+content. W_HTML_DEPTH signals deep container text fallback.
 
 Simple definition pairs, including explicit div groups, use key/value entries.
 For shared, empty or incomplete groups, the parser keeps each group in one
 labeled text block and reports W_HTML_DEFINITION_GROUP. The marker [empty]
-represents an empty member. Inner formatting can be lost. List markers
-preserve literal source order. W_HTML_LIST_RENDERING flags cases where
+represents a term or definition with no extracted text. A literal [empty]
+or a value beginning with "Literal - " gets a "Literal - " prefix. Each
+member occupies one source line. Content between members stays in order
+without receiving an inferred role. Inner formatting can be lost. List markers
+preserve literal source order. Reversed lists may retain literal indentation.
+W_HTML_LIST_RENDERING flags common cases where
 Markdown can change indentation, numbering, signs or continuation ownership.
-W_HTML_LIST_TEXT reports text-only fallback for content outside list items.
+The warning is heuristic. W_HTML_LIST_TEXT reports text-only fallback
+for content outside list items. When nesting exceeds 100 levels or 400
+indent columns, W_HTML_LIST_DEPTH reports reduction to text.
+Inline HTML in list, cell and definition text preserves adjacent digits.
+Superscripts and subscripts use ^(...) and _(...) as text conventions without
+evaluating expressions. Definition images use alternate text or [image]
+without resolving the image. Malformed lists and definitions can lose their
+hierarchy. Warnings are not a guarantee of browser-equivalent output.
+
+The range planner reuses one grid per table. When the header character
+count times the number of body rows exceeds 8,000,000 for a multi-row
+split, the chunker keeps the table intact to bound repeated header work.
 Chunk token targets and over_budget describe size only. They do not certify
 completeness. Consult document warnings for omissions and preview limits.
 
 ## Formula handling (XLSX only)
+
+A pristine empty sheet retains its heading without an invented data row.
+An empty preview does not prove that the entire sheet is empty. Streaming
+cannot distinguish all uncached formulas from blanks. W_XLSX_CHART_SHEET
+reports skipped chart tabs. Compact previews with custom formats report
+W_XLSX_COMPACT_FORMAT because the stored values can omit display-only units
+or scaling. Ordinary merged cells stay on the table path. The structured
+spans are authoritative for the extracted grid. Markdown can show blanks
+under a span, including at a chunk boundary.
 
 For XLSX files up to and including the large-file threshold (10 MiB), the parser performs
 a dual load:

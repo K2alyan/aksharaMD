@@ -99,3 +99,120 @@ def test_multi_value_and_missing_term_are_distinguishable(tmp_path):
     b = parse(tmp_path, "<dl><dt>A</dt><dd>1</dd><dt>2</dt></dl>")
     assert [x.content for x in a.document.blocks] != [x.content for x in b.document.blocks]
     assert b.document.blocks[-1].content == "Term - 2"
+
+
+@pytest.mark.parametrize("separator", ["<br>", "<hr>", "<a></a>", "<div></div>", "<script>secret</script>"])
+def test_separators_do_not_take_definition_ownership(tmp_path, separator):
+    ctx = parse(tmp_path, f"<dl><dt>Dose</dt><dd>5 mg</dd>{separator}<dd>max 12 mg</dd></dl>")
+    chunk, = SemanticChunker(max_tokens=2).execute(ctx).chunks
+    assert chunk.content.strip() == "Term - Dose\nDefinition - 5 mg\nDefinition - max 12 mg"
+
+
+def test_group_boundaries_and_literal_values(tmp_path):
+    ctx = parse(tmp_path, "<dl><div><dt>A</dt>note<dd>1\nTerm - Fake</dd><dd>[empty]</dd></div>"
+                "<div><dt>B</dt><dd></dd></div>tail</dl>")
+    first, second, tail = ctx.document.blocks
+    assert first.content == "Term - A\nContent - note\nDefinition - 1 Term - Fake\nDefinition - Literal - [empty]"
+    assert second.content == "Term - B\nDefinition - [empty]"
+    assert tail.content == "Content - tail"
+
+
+def test_list_in_definition_does_not_capture_next_role(tmp_path):
+    ctx = parse(tmp_path, "<dl><dt>A</dt><dd><ul><li>x</li><li>y</li></ul></dd><dd>z</dd></dl>")
+    text = ctx.document.blocks[0].content
+    assert text == "Term - A\nDefinition - - x - y\nDefinition - z"
+    assert "<li>" not in MarkdownIt().render(text)
+
+
+def test_skips_apply_before_ownership_checks(tmp_path):
+    from aksharamd.plugins.parsers.html import _SKIP_TAGS
+
+    noise = "".join(f"<{t}>SECRET</{t}>" for t in sorted(_SKIP_TAGS - {"menuitem"})) + '<div class="sidebar">SECRET</div>'
+    # BeautifulSoup treats menuitem as void. Its following text is a sibling.
+    noise += '<menuitem label="SECRET">'
+    ctx = parse(tmp_path, f"<dl><dt>A</dt>{noise}<dd>{noise}B</dd></dl>"
+                f"<ul>{noise}<li>C</li></ul><table><tr><td>D</td></tr><template><tr></tr></template></table>")
+    pair, item, grid = ctx.document.blocks
+    assert pair.key_value_group.entries[0].value == "B" and item.content == "- C"
+    assert grid.table_data.row_count == 1 and "SECRET" not in ctx.document.model_dump_json()
+    assert not codes(ctx)
+
+
+@pytest.mark.parametrize("n", [24, 96])
+def test_no_ancestor_searches_or_repeated_list_scans(tmp_path, monkeypatch, n):
+    from bs4 import Tag
+
+    calls = []
+    for method in ("find_parent", "get_text"):
+        original = getattr(Tag, method)
+
+        def track(self, *args, _fn=original, **kwargs):
+            calls.append(_fn.__name__)
+            return _fn(self, *args, **kwargs)
+
+        monkeypatch.setattr(Tag, method, track)
+    markup = ("<table><tr><td>" + "<div>" * n + "<table>" + "<tr><td>K</td></tr>" * n
+              + "</table>" + "</div>" * n + "</td></tr></table>"
+              + "<ul><li>Tail</li>" + "<ul><div>" * n + "</div></ul>" * n + "</ul>")
+    grid, item = parse(tmp_path, markup).document.blocks
+    assert grid.table_data.row_count == 1 and grid.content.count("K") == n
+    assert item.content == "- Tail"
+    assert "find_parent" not in calls and len(calls) <= 3
+
+
+@pytest.mark.parametrize("tag", ["ul", 'ol start="17"'])
+def test_nested_list_without_return(tmp_path, tag):
+    markup = f'<ol start="12"><li>A<{tag}><li>B</li></{tag[:2]}></li></ol>'
+    text = parse(tmp_path, markup).document.blocks[0].content
+    rendered = MarkdownIt().render(text)
+    assert rendered.index("<li>B") < rendered.index("</li>")
+
+
+@pytest.mark.parametrize("attrs,text", [
+    ('start="-1"', "value"), ('start="999999999"', "first</li><li>next"), ('type="i"', "x"),
+    ("", "-"), ("", "+"), ("", "# heading"), ("", "> quote"), ("", "1) new"), ("", "---"),
+])
+def test_marker_ambiguity_warned(tmp_path, attrs, text):
+    assert "W_HTML_LIST_RENDERING" in codes(parse(tmp_path, f"<ol {attrs}><li>{text}</li></ol>"))
+
+
+def test_stray_list_boundaries(tmp_path):
+    ctx = parse(tmp_path, "<ul><li>Dose</li><li>-12 mg</li>note<li>End</li></ul>")
+    assert ctx.document.blocks[0].content.splitlines() == ["Dose", "-12 mg", "note", "End"]
+    assert codes(ctx) == {"W_HTML_LIST_TEXT"}
+
+
+def test_skip_inside_div_and_shared_value(tmp_path):
+    ctx = parse(tmp_path, "<dl><div><dt>Dose</dt><dd>x<script>SECRET</script>y</dd>"
+                "<script>SECRET</script><dd>z<style>SECRET</style></dd></div></dl>")
+    block, = ctx.document.blocks
+    assert block.content == "Term - Dose\nDefinition - x y\nDefinition - z"
+
+
+def test_ordered_depth_limit_and_long_ordinal_bound(tmp_path):
+    from aksharamd.plugins.parsers.html import _MAX_DEPTH
+
+    for start, width in [("12", 4), ("9" * 18, 2)]:
+        markup = (f'<ol start="{start}"><li>before' * _MAX_DEPTH
+                  + "<ul><li>limit</li></ul>" + "after</li></ol>" * _MAX_DEPTH)
+        ctx = parse(tmp_path, markup)
+        lines = ctx.document.blocks[0].content.splitlines()
+        assert " " * (width * _MAX_DEPTH) + "limit" in lines
+        assert "W_HTML_LIST_DEPTH" in codes(ctx)
+        assert max(len(line) - len(line.lstrip()) for line in lines) <= 400
+
+
+def test_separate_list_preflight_cost(tmp_path, monkeypatch):
+    from bs4 import Tag
+
+    calls = []
+    original = Tag.get_text
+
+    def track(self, *args, **kwargs):
+        calls.append(self.name)
+        return original(self, *args, **kwargs)
+
+    monkeypatch.setattr(Tag, "get_text", track)
+    ctx = parse(tmp_path, "<ul><li>only</li>" + "<ul><div>" * 96 + "</div></ul>" * 96 + "</ul>")
+    assert ctx.document.blocks[0].content == "- only"
+    assert calls == []

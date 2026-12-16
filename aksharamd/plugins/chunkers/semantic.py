@@ -5,11 +5,10 @@ import logging
 from ...context import CompilationContext
 from ...models.block import Block, BlockType, ExtractionConfidence
 from ...models.chunk import Chunk
-from ...renderers.table_markdown import render_row_range
 from ...utils import count_tokens
 from ..base import ChunkerPlugin
 from ..registry import register_plugin
-from .table_splitter import make_table_chunk_meta, split_table_into_ranges
+from .table_splitter import iter_table_chunks, make_table_chunk_meta
 
 logger = logging.getLogger(__name__)
 
@@ -152,9 +151,7 @@ class SemanticChunker(ChunkerPlugin):
                     flush(current_blocks, current_heading)
                     current_blocks = []
                     current_tokens = 0
-                ranges = split_table_into_ranges(block.table_data, self.max_tokens)
-                for plan in ranges:
-                    content = render_row_range(block.table_data, plan.row_start, plan.row_end)
+                for plan, content in iter_table_chunks(block.table_data, self.max_tokens):
                     token_count = count_tokens(content)
                     pages = [block.page] if block.page is not None else []
                     conf_entry = conf_summary_for_block(block)

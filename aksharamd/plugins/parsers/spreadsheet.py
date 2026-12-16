@@ -193,9 +193,9 @@ class XlsxParser(ParserPlugin):
 
         try:
             # Primary load: cached values for display text
-            wb = openpyxl.load_workbook(str(path), read_only=read_only, data_only=True)
-        except Exception as e:
-            ctx.error("XLSX_PARSE_ERROR", str(e))
+            wb = openpyxl.load_workbook(handles.enter_context(path.open("rb")), read_only=read_only, data_only=True)
+        except Exception:
+            ctx.error("XLSX_PARSE_ERROR", "Workbook could not be opened.")
             return ctx
 
         handles.callback(wb.close)
@@ -203,7 +203,7 @@ class XlsxParser(ParserPlugin):
         wb_f = None
         if not read_only:
             try:
-                wb_f = openpyxl.load_workbook(str(path), read_only=False, data_only=False)
+                wb_f = openpyxl.load_workbook(handles.enter_context(path.open("rb")), read_only=False, data_only=False)
                 handles.callback(wb_f.close)
             except Exception:
                 wb_f = None
@@ -211,7 +211,7 @@ class XlsxParser(ParserPlugin):
             ctx.warn(
                 code="W_XLSX_STREAMING_LIMIT",
                 message=(
-                    "Streaming mode skips formula expressions and merged ranges. "
+                    "Streaming mode skips formula expressions, number formats and merged ranges. "
                     "Cells with no cached formula result may appear blank."
                 ),
                 source=str(path),
@@ -225,6 +225,14 @@ class XlsxParser(ParserPlugin):
         style_open_failed = False
         for sheet_number, sheet_name in enumerate(wb.sheetnames, start=1):
             ws = wb[sheet_name]
+            if not hasattr(ws, "iter_rows"):
+                ctx.warn(
+                    code="W_XLSX_CHART_SHEET",
+                    message=f"Sheet {sheet_number} is not a worksheet. Its chart content was skipped.",
+                    source=str(path),
+                    metadata={"parser": self.name, "sheet_number": sheet_number, "warning_maturity": "candidate"},
+                )
+                continue
             ws_f = wb_f[sheet_name] if wb_f is not None else None
 
             blocks.append(Block(type=BlockType.HEADING, content=sheet_name, level=2, index=idx))
@@ -239,7 +247,7 @@ class XlsxParser(ParserPlugin):
             clipped_cells = 0
             formulas_without_values = 0
             data_tables = 0
-            format_read_failed = False
+            format_read_failed = not read_only and ws_f is None
             extent_uncertain = False
             beyond_preview = False
             formula_read_failed = not read_only and ws_f is None
@@ -255,7 +263,11 @@ class XlsxParser(ParserPlugin):
             if read_only:
                 # Streaming dimensions are producer hints. Probe the bounded
                 # window once so a stale narrow dimension cannot erase cells.
-                window = list(ws.iter_rows(max_row=row_limit + 1, max_col=_MAX_COLS))
+                try:
+                    window = list(ws.iter_rows(max_row=row_limit + 1, max_col=_MAX_COLS))
+                except Exception:
+                    ctx.error("XLSX_PARSE_ERROR", f"Sheet {sheet_number} could not be read.")
+                    return ctx
                 # Look ahead without exporting the probe row or widening the grid.
                 if len(window) > row_limit:
                     beyond_preview = any(item.value is not None for item in window.pop())
@@ -336,7 +348,7 @@ class XlsxParser(ParserPlugin):
                             # cell shadows).  Fall back to the display-only value
                             # rather than aborting the whole sheet parse.
                             formula_read_failed = True
-
+                            format_read_failed = True
                         else:
                             try:
                                 nf = fc.number_format
@@ -453,7 +465,12 @@ class XlsxParser(ParserPlugin):
                     },
                 )
 
-            if not cells:
+            # openpyxl may synthesize A1 even for a pristine worksheet.
+            # Keep the sheet heading and any evidence-bearing blank cells.
+            if not cells or (not read_only and not limits and not formula_read_failed and not format_read_failed
+                             and len(cells) == 1 and cells[0].raw_value is None
+                             and cells[0].data_type == "n" and not cells[0].number_format
+                             and not masters):
                 continue
 
             # Count populated rows (rows with at least one non-empty cell)
@@ -463,23 +480,23 @@ class XlsxParser(ParserPlugin):
             # Check for two-column key-value layout
             # A key/value entry cannot carry a formula or its range definition.
             label_value = not clipped_merges and _is_kv_region(cells, populated_row_count, col_count)
-            if label_value and not any(cell.data_type == "f" for cell in cells):
+            kv_group = None
+            if label_value and not masters and not any(cell.data_type == "f" for cell in cells):
                 kv_group = _xlsx_cells_to_kv_group(cells, sheet_name)
-                if kv_group is not None:
-                    kv_block = Block.from_key_value_group(
-                        kv_group,
-                        page=None,
-                        index=idx,
-                        confidence=ExtractionConfidence.EXTRACTED,
-                    )
-                    blocks.append(kv_block)
-                    idx += 1
-                    continue  # skip the normal table-block emission for this sheet
-
-            if not read_only and any(c.number_format for c in cells):
+            if kv_group is not None and any(c.number_format for c in cells):
+                ctx.warn(
+                    code="W_XLSX_COMPACT_FORMAT",
+                    message=f"Sheet {sheet_number} uses compact values without display formats. "
+                            "Units or scaling present only in formats may be absent.",
+                    source=str(path),
+                    metadata={"parser": self.name, "sheet_number": sheet_number, "warning_maturity": "candidate"},
+                )
+            if kv_group is None and not read_only and any(c.number_format for c in cells):
                 if style_book is None and not style_open_failed:
                     try:
-                        style_book = openpyxl.load_workbook(str(path), read_only=True, data_only=True)
+                        style_book = openpyxl.load_workbook(
+                            handles.enter_context(path.open("rb")), read_only=True, data_only=True,
+                        )
                         handles.callback(style_book.close)
                     except Exception:
                         style_open_failed = True
@@ -498,25 +515,35 @@ class XlsxParser(ParserPlugin):
             actual_max = worksheet_rows or rows_added
             omitted = max(0, actual_max - rows_added)
 
-            table = TableData(
-                row_count=rows_added,
-                column_count=col_count or 1,
-                cells=cells,
-                header_rows=[] if label_value else [0],
-                header_detection="none" if label_value else "assumed_first_row",
-                span_detection="native" if not read_only else "unsupported",
-                extraction_method=ExtractionMethod.XLSX_NATIVE,
-                sheet=sheet_name,
-                metadata={
-                    "omitted_rows": None if extent_uncertain else omitted,
-                    **({"omitted_rows_basis": "unknown" if extent_uncertain else "declared"} if read_only else {}),
-                    **({"xlsx_label_value": True} if label_value else {}),
-                    "read_only_mode": read_only,
-                    **({"formula_available": wb_f is not None} if not read_only else {}),
-                },
-            )
-            blocks.append(Block.from_table(table, index=idx))
-            idx += 1
+            if kv_group is not None:
+                kv_block = Block.from_key_value_group(
+                    kv_group,
+                    page=None,
+                    index=idx,
+                    confidence=ExtractionConfidence.EXTRACTED,
+                )
+                blocks.append(kv_block)
+                idx += 1
+            else:
+                table = TableData(
+                    row_count=rows_added,
+                    column_count=col_count or 1,
+                    cells=cells,
+                    header_rows=[] if label_value else [0],
+                    header_detection="none" if label_value else "assumed_first_row",
+                    span_detection="native" if not read_only else "unsupported",
+                    extraction_method=ExtractionMethod.XLSX_NATIVE,
+                    sheet=sheet_name,
+                    metadata={
+                        "omitted_rows": None if extent_uncertain else omitted,
+                        **({"omitted_rows_basis": "unknown" if extent_uncertain else "declared"} if read_only else {}),
+                        **({"xlsx_label_value": True} if label_value else {}),
+                        "read_only_mode": read_only,
+                        **({"formula_available": wb_f is not None} if not read_only else {}),
+                    },
+                )
+                blocks.append(Block.from_table(table, index=idx))
+                idx += 1
 
             if omitted > 0 or beyond_preview:
                 notice = ("Additional rows may be omitted; the exact extent is unverified."

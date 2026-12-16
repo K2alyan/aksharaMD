@@ -67,7 +67,8 @@ def test_formula_label_is_not_a_repeated_header(tmp_path, monkeypatch, streaming
     else:
         table, = [b.table_data for b in ctx.document.blocks if b.table_data]
         assert table.header_rows == [] and table.header_detection == "none"
-        assert all(c.metadata["header_rows"] == [] for c in chunks if c.metadata.get("table_id"))
+        parts = [c for c in chunks if c.metadata.get("table_id")]
+        assert len(parts) > 1 and all(c.metadata["header_rows"] == [] for c in parts)
         assert "=6-19" in markdown and "Alpha | =6-19 |\n| ---" not in markdown
 
 
@@ -164,3 +165,118 @@ def test_streaming_threshold_equality(tmp_path, monkeypatch):
     assert not any(i.code == "W_XLSX_STREAMING_LIMIT" for i in read(path).validation.issues)
     monkeypatch.setattr(xlsx, "_XLSX_LARGE_FILE_BYTES", path.stat().st_size - 1)
     assert any(i.code == "W_XLSX_STREAMING_LIMIT" for i in read(path).validation.issues)
+
+
+@pytest.mark.parametrize("streaming", [False, True])
+def test_empty_sheets_and_falsey_measurements(tmp_path, monkeypatch, streaming):
+    path = tmp_path / "empty.xlsx"
+    book = openpyxl.Workbook()
+    book.active.title = "Empty"
+    book.create_sheet("Values").append([0, False])
+    book.create_sheet("Blank")
+    book.save(path)
+    book.close()
+    if streaming:
+        monkeypatch.setattr(xlsx, "_XLSX_LARGE_FILE_BYTES", 0)
+    ctx = read(path)
+    assert not ctx.validation.errors
+    tables = [b.table_data for b in ctx.document.blocks if b.table_data]
+    assert all(t.row_count > 0 and max(t.header_rows or [0]) < t.row_count for t in tables)
+    assert [t.sheet for t in tables] == ["Values"]
+    assert [c.text for c in tables[0].cells] == ["0", "False"]
+
+
+def test_failed_evidence_cell_discloses_both_losses(tmp_path, monkeypatch):
+    path = tmp_path / "labels.xlsx"
+    book = openpyxl.Workbook()
+    for name in ["Alpha", "Beta", "Gamma"]:
+        book.active.append([name, 5])
+    book.save(path)
+    book.close()
+    load = openpyxl.load_workbook
+
+    def fail(*args, **kwargs):
+        raise ValueError("PRIVATE")
+
+    def wrapped(*args, **kwargs):
+        wb = load(*args, **kwargs)
+        if not kwargs.get("data_only"):
+            wb.active.cell = fail
+        return wb
+
+    monkeypatch.setattr(openpyxl, "load_workbook", wrapped)
+    ctx = read(path)
+    assert {i.code for i in ctx.validation.issues} == {
+        "W_XLSX_FORMULA_UNAVAILABLE", "W_XLSX_NUMBER_FORMAT_UNAVAILABLE",
+    }
+    assert "PRIVATE" not in ctx.validation.model_dump_json()
+    assert any("Alpha" in b.content for b in ctx.document.blocks)
+
+
+def test_blank_header_charged_once_and_no_repeated_data(tmp_path):
+    from aksharamd.plugins.chunkers.table_splitter import split_table_into_ranges
+    from aksharamd.renderers.table_markdown import render_row_range
+    from aksharamd.utils import count_tokens
+
+    path = tmp_path / "ranges.xlsx"
+    book = openpyxl.Workbook()
+    for i in range(18):
+        book.active.append([f"Key{i}", "=1" if not i else i])
+    book.save(path)
+    book.close()
+    table, = [b.table_data for b in read(path).document.blocks if b.table_data]
+    assert table.metadata["xlsx_label_value"]
+    plans = split_table_into_ranges(table, 48)
+    assert 1 < len(plans) <= 6
+    assert all(count_tokens(render_row_range(table, p.row_start, p.row_end)) <= 48 for p in plans)
+    table.header_rows = [0]
+    assert "Key0" not in render_row_range(table, 4, 5)
+
+
+@pytest.mark.parametrize("streaming", [False, True])
+def test_empty_only_compiles(tmp_path, monkeypatch, streaming):
+    path = tmp_path / "empty-only.xlsx"
+    book = openpyxl.Workbook()
+    book.save(path)
+    book.close()
+    if streaming:
+        monkeypatch.setattr(xlsx, "_XLSX_LARGE_FILE_BYTES", 0)
+    ctx = Compiler(output_dir=str(tmp_path / "out")).compile(str(path))
+    assert not ctx.validation.errors
+    assert [b.content for b in ctx.document.blocks] == ["Sheet"]
+
+
+def test_compact_preview_retains_omission_notice(tmp_path, monkeypatch):
+    path = tmp_path / "short.xlsx"
+    book = openpyxl.Workbook()
+    for i in range(4):
+        book.active.append([f"K{i}", i])
+    book.save(path)
+    book.close()
+    monkeypatch.setattr(xlsx, "_MAX_ROWS_PER_SHEET", 2)
+    ctx = read(path)
+    assert any(b.key_value_group for b in ctx.document.blocks)
+    assert "1 additional rows omitted" in ctx.document.blocks[-1].content
+    assert "K3" not in ctx.document.model_dump_json()
+
+
+def test_empty_preview_missing_extent(tmp_path, monkeypatch):
+    src = tmp_path / "late.xlsx"
+    path = tmp_path / "unknown.xlsx"
+    book = openpyxl.Workbook()
+    book.active.cell(600, 1, "LATE")
+    book.create_sheet("Next").append([1, 2, 3])
+    book.save(src)
+    book.close()
+    with ZipFile(src) as reader, ZipFile(path, "w") as writer:
+        for name in reader.namelist():
+            data = reader.read(name)
+            if name.endswith("/sheet1.xml"):
+                assert b'<dimension ref="A600:A600"/>' in data
+                data = data.replace(b'<dimension ref="A600:A600"/>', b"")
+            writer.writestr(name, data)
+    monkeypatch.setattr(xlsx, "_XLSX_LARGE_FILE_BYTES", 0)
+    ctx = read(path)
+    assert [b.table_data.sheet for b in ctx.document.blocks if b.table_data] == ["Next"]
+    assert "LATE" not in ctx.document.model_dump_json()
+    assert "W_XLSX_DIMENSION_UNCERTAIN" in {i.code for i in ctx.validation.issues}

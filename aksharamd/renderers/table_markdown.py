@@ -1,6 +1,15 @@
 from __future__ import annotations
 
-from ..models.table import TableData
+from functools import cached_property
+
+from ..models.table import ExtractionMethod, TableData
+from ..utils import escape_tag_openers
+
+
+def _caption(table: TableData) -> str:
+    if table.extraction_method == ExtractionMethod.HTML_NATIVE and table.caption:
+        return escape_tag_openers(table.caption) + "\n\n"
+    return ""
 
 
 def render_table_markdown(table: TableData) -> str:
@@ -42,7 +51,12 @@ def render_table_markdown(table: TableData) -> str:
             sep_parts = ["---"] * table.column_count
             lines.append("| " + " | ".join(sep_parts) + " |")
 
-    return "\n".join(lines)
+    return _caption(table) + "\n".join(lines)
+
+
+def render_blank_header(table: TableData) -> str:
+    """Structural header for label/value tables, shared with the range planner."""
+    return "\n".join("| " + " | ".join([value] * table.column_count) + " |" for value in ("", "---"))
 
 
 def render_row_range(table: TableData, row_start: int, row_end: int) -> str:
@@ -52,38 +66,44 @@ def render_row_range(table: TableData, row_start: int, row_end: int) -> str:
     automatically, with the separator emitted after the last header row.
     Used by the table-aware chunker to render table sub-ranges for embedding.
     """
-    if table.row_count == 0 or table.column_count == 0:
-        return ""
-    row_start = max(0, row_start)
-    row_end = min(table.row_count - 1, row_end)
-    if row_start > row_end:
-        return ""
+    return TableRowRenderer(table).render(row_start, row_end)
 
-    # Never promote a measurement into a repeated header.
-    label_value = table.metadata.get("xlsx_label_value")
-    header_rows_sorted = sorted(table.header_rows) if label_value else sorted(table.header_rows or [0])
-    last_header = header_rows_sorted[-1] if header_rows_sorted else -1
 
-    # Prepend header for body-only ranges
-    if row_start > last_header:
-        rows_to_render = header_rows_sorted + list(range(row_start, row_end + 1))
-    else:
-        rows_to_render = list(range(row_start, row_end + 1))
+class TableRowRenderer:
+    """Share the sparse display grid only while chunking one unchanged table."""
 
-    grid: dict[tuple[int, int], str] = {}
-    for cell in table.cells:
-        grid[(cell.row, cell.column)] = _render_cell_text(cell.text)
+    def __init__(self, table: TableData) -> None:
+        self.table = table
+        self.header_rows = [] if table.metadata.get("xlsx_label_value") else sorted(table.header_rows) or [0]
+        self.last_header = self.header_rows[-1] if self.header_rows else -1
 
-    lines: list[str] = []
-    if label_value:
-        lines.extend(["| " + " | ".join([value] * table.column_count) + " |" for value in ("", "---")])
-    for r in rows_to_render:
-        row_parts = [grid.get((r, c), " ") for c in range(table.column_count)]
-        lines.append("| " + " | ".join(row_parts) + " |")
-        if r == last_header:
-            lines.append("| " + " | ".join(["---"] * table.column_count) + " |")
+    @cached_property
+    def _grid(self) -> dict[tuple[int, int], str]:
+        return {(cell.row, cell.column): _render_cell_text(cell.text) for cell in self.table.cells}
 
-    return "\n".join(lines)
+    def render(self, row_start: int, row_end: int) -> str:
+        row_start = max(0, row_start)
+        row_end = min(self.table.row_count - 1, row_end)
+        width = self.table.column_count
+        if row_start > row_end or not width:
+            return ""
+
+        last_header = self.last_header
+        rows = list(range(row_start, row_end + 1))
+        if row_start > last_header:
+            rows = self.header_rows + rows
+
+        grid = self._grid
+        lines: list[str] = []
+        if not self.header_rows:
+            lines.append(render_blank_header(self.table))
+        for r in rows:
+            row_parts = [grid.get((r, c), " ") for c in range(width)]
+            lines.append("| " + " | ".join(row_parts) + " |")
+            if r == last_header:
+                lines.append("| " + " | ".join(["---"] * width) + " |")
+
+        return _caption(self.table) + "\n".join(lines)
 
 
 def _render_cell_text(text: str) -> str:
@@ -92,7 +112,7 @@ def _render_cell_text(text: str) -> str:
     text = text.replace("\r\n", " ").replace("\r", " ").replace("\n", " ")
     # Escape pipe characters
     text = text.replace("|", r"\|")
-    return text
+    return escape_tag_openers(text)
 
 
 def _tsv_cell_text(text: str) -> str:
