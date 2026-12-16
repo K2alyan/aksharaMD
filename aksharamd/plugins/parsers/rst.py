@@ -29,6 +29,9 @@ def _rst_to_html(text: str, *, safe_mode: bool = False) -> str:
             text,
             writer=html5_polyglot.Writer(),
             settings_overrides={
+                # Docutils reads configuration after applying these defaults.
+                # A document's directory must not control parser policy.
+                "_disable_config": True,
                 **({"file_insertion_enabled": False, "raw_enabled": False} if safe_mode else {}),
                 "halt_level": 5,       # don't raise on warnings
                 "report_level": 5,     # suppress docutils stderr noise
@@ -48,7 +51,8 @@ class RSTParser(ParserPlugin):
         path = Path(ctx.source)
         text = _read_file(path)
 
-        html = _rst_to_html(text, safe_mode=ctx.safe_mode)
+        restricted = ctx.safe_mode or ctx.remote_source
+        html = _rst_to_html(text, safe_mode=restricted)
         soup = BeautifulSoup(html, "html.parser")
 
         title: str | None = None
@@ -62,7 +66,7 @@ class RSTParser(ParserPlugin):
 
         _body = soup.find("main") or soup.find("body") or soup
         body: Tag = _body if isinstance(_body, Tag) else soup
-        _walk(body, blocks, assets, idx, source_path=None if ctx.safe_mode else path)
+        _walk(body, blocks, assets, idx, source_path=None if restricted else path)
         _report_html_fallbacks(ctx, blocks, self.name)
 
         doc = Document(

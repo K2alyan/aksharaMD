@@ -6,6 +6,8 @@ from contextlib import ExitStack
 from pathlib import Path
 from typing import TYPE_CHECKING, BinaryIO
 
+from pydantic import ValidationError
+
 from ...context import CompilationContext
 from ...models.block import Block, BlockType, ExtractionConfidence
 from ...models.document import Document
@@ -35,21 +37,21 @@ def _build_merged_ranges(ws) -> tuple[dict[tuple[int, int], tuple[int, int]], se
     """
     masters: dict[tuple[int, int], tuple[int, int]] = {}
     slaves: set[tuple[int, int]] = set()
-    try:
-        for rng in ws.merged_cells.ranges:
-            mr = rng.min_row - 1
-            mc = rng.min_col - 1
-            if mr >= _MAX_ROWS_PER_SHEET + 1 or mc >= _MAX_COLS:
-                continue
-            row_span = rng.max_row - rng.min_row + 1
-            col_span = rng.max_col - rng.min_col + 1
-            masters[(mr, mc)] = (row_span, col_span)
-            for row in range(rng.min_row, min(rng.max_row, _MAX_ROWS_PER_SHEET + 1) + 1):
-                for col in range(rng.min_col, min(rng.max_col, _MAX_COLS) + 1):
-                    if row != rng.min_row or col != rng.min_col:
-                        slaves.add((row - 1, col - 1))
-    except Exception:
-        pass
+    for rng in ws.merged_cells.ranges:
+        anchor = rng.min_row - 1, rng.min_col - 1
+        if anchor[0] >= _MAX_ROWS_PER_SHEET + 1 or anchor[1] >= _MAX_COLS:
+            continue
+        # Validate every covered preview slot, including anchors. An anchor
+        # hidden by another range would otherwise disappear before validation.
+        for row in range(anchor[0], min(rng.max_row, _MAX_ROWS_PER_SHEET + 1)):
+            for col in range(anchor[1], min(rng.max_col, _MAX_COLS)):
+                slot = row, col
+                if slot in masters or slot in slaves:
+                    raise ValueError("Overlapping worksheet merges")
+                if slot == anchor:
+                    masters[slot] = (rng.max_row - row, rng.max_col - col)
+                else:
+                    slaves.add(slot)
     return masters, slaves
 
 
@@ -182,7 +184,12 @@ class XlsxParser(ParserPlugin):
 
     def execute(self, ctx: CompilationContext) -> CompilationContext:
         with ExitStack() as handles:
-            return self._read_workbook(ctx, handles)
+            try:
+                return self._read_workbook(ctx, handles)
+            except ValidationError:
+                # Model exceptions carry the original inputs in errors().
+                ctx.error("XLSX_PARSE_ERROR", "Workbook data could not be validated.")
+                return ctx
 
     def _read_workbook(self, ctx: CompilationContext, handles: ExitStack) -> CompilationContext:
         import openpyxl
@@ -248,7 +255,11 @@ class XlsxParser(ParserPlugin):
             blocks.append(Block(type=BlockType.HEADING, content=sheet_name, level=2, index=idx))
             idx += 1
 
-            masters, slaves = _build_merged_ranges(ws) if not read_only else ({}, set())
+            try:
+                masters, slaves = _build_merged_ranges(ws) if not read_only else ({}, set())
+            except (ValueError, AttributeError, TypeError):
+                ctx.error("XLSX_PARSE_ERROR", f"Sheet {sheet_number} has invalid merged ranges.")
+                return ctx
 
             cells: list[TableCell] = []
             col_count = 0
@@ -570,7 +581,7 @@ class XlsxParser(ParserPlugin):
                         **({"formula_available": wb_f is not None} if not read_only else {}),
                     },
                 )
-                blocks.append(Block.from_table(table, index=idx))
+                blocks.append(Block.from_table(table, index=idx, metadata={"sheet": sheet_name}))
                 idx += 1
 
             if omitted > 0 or beyond_preview:
@@ -645,7 +656,7 @@ class XlsParser(ParserPlugin):
                 sheet=sheet.name,
                 metadata={"omitted_rows": omitted},
             )
-            blocks.append(Block.from_table(table, index=idx))
+            blocks.append(Block.from_table(table, index=idx, metadata={"sheet": sheet.name}))
             idx += 1
 
             if omitted > 0:

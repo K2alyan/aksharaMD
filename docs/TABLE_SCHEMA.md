@@ -118,11 +118,13 @@ An HTML table without a header uses an empty structural header. Row zero
 stays data. For a multi-row header the GFM separator follows the first row
 and further header rows remain visible. Use structured header_rows for roles.
 
-In safe mode the HTML traversal does not resolve neighboring image files.
-The RST parser also disables raw directives and file insertion in Docutils
-in that mode. Those directives can omit content. Use ordinary RST conversion
-only with trusted inputs. A source dispatched to a code parser can instead
-produce a fenced block without interpreting directives.
+In safe mode or for HTTP(S) and S3 downloads, HTML and structured RST
+do not resolve neighboring images. Structured RST also disables raw
+directives and file insertion in those cases. Docutils configuration
+files cannot override parser settings. Use ordinary structured RST only
+with trusted local inputs. Default .rst dispatch uses TextParser, which
+does not interpret directives. A separately registered RSTParser does.
+Other entry points such as watch and corpus do not imply safe mode.
 
 Top-level image attachment considers the first 20 assets, up to 5 MiB
 each and 20 MiB combined. A supported raster signature is only a format
@@ -134,10 +136,14 @@ automatically follow links, evaluate formulas or share private manifests.
 The range planner reuses one display grid per table. Splitting shares
 a budget of 8,000,000 characters per document across planned header
 and caption work, chunk heading fields and carried overlap. The planner
-charges the full prefix for each body row before incremental tokenization.
-It keeps the table intact when that estimate exceeds the remaining budget
-or four times the full rendering, or a captioned prefix consumes the token
-target. Optional heading or overlap reductions set heading_context_omitted
+estimates HTML ranges from individual row costs when the full prefix fits.
+It reserves the prefix per planned range for verification and output,
+then checks each rendered range. Other per-row planning charges the full
+prefix for each body row. A split can be declined when repeated work exceeds
+the remaining budget or four times the full rendering, a captioned prefix
+consumes the token target or the plan cannot be verified. An intact table
+can exceed a model's input limit. Check the whole source before indexing.
+Optional heading or overlap reductions set heading_context_omitted
 or overlap_limited on the affected chunk. The original source blocks remain.
 The budget covers repeated context, not total output bytes or input expansion.
 Chunk token targets and over_budget describe size only. They do not certify
@@ -214,6 +220,17 @@ estimates, not measured totals. Gaps beyond the probe can hide further data.
 - **Merged cells in XLSX read-only mode**: when a file exceeds the large-file
   threshold, openpyxl is opened in `read_only=True` mode. Merged cell ranges
   are not available in this mode; spans are not detected.
-- **PDF tables**: structured table extraction for PDF is not yet implemented.
-  PDF table blocks continue to use `table_data=None` with content-based checksums.
+- **PDF tables**: some native tables carry structured grids and can be
+  stitched. Detection and reading order remain heuristic. Clipped text can
+  survive extraction, including an invisible minus sign. Labels and
+  measurements can be misassigned even at HIGH readiness without warnings.
+  Check the rendered source. Neither clipping nor hidden styling is redaction.
+- **Spreadsheets**: hidden sheets, rows and columns can be exported silently.
+  Legacy XLS previews can omit columns after 20 without a warning. Error and
+  date codes can appear as numbers and booleans as 0 or 1. Verify source
+  types and display formats independently.
+- **Markup**: literal text can acquire Markdown semantics, including link
+  references and remote images even with raw HTML disabled. Block remote
+  resources in viewers. Script joiners and soft hyphens are preserved as
+  characters, without asserting their visual interpretation.
 - **PPTX, ODF**: these parsers have not yet been migrated to the structured model.

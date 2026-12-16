@@ -1051,6 +1051,7 @@ class Compiler:
                 ocr_backend=self.ocr_backend,
                 task_profile=self.task_profile,
             )
+            ctx.remote_source = _temp_path is not None
             ctx.progress = on_stage  # parsers can call ctx.progress() for fine-grained events
 
             def timed(name: str) -> _StageTimer:

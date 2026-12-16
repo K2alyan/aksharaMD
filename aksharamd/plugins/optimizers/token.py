@@ -117,7 +117,10 @@ class TokenOptimizer(OptimizerPlugin):
         # and provenance; checksum-wide removal can erase body facts as well.
 
         # Merge fragmented headings (e.g. PDF cover title split across lines)
-        blocks = _merge_fragmented_headings(blocks)
+        # Workbook headings are worksheet boundaries, even when an empty
+        # worksheet leaves two or more consecutive headings.
+        if ctx.document.file_type not in {"xlsx", "xlsm", "xltx", "xltm", "xls"}:
+            blocks = _merge_fragmented_headings(blocks)
 
         # Merge short fragments
         blocks = _merge_fragments(blocks)

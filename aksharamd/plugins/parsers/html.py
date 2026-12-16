@@ -919,7 +919,7 @@ class HTMLParser(ParserPlugin):
 
         _body = soup.find("body") or soup
         body: Tag = _body if isinstance(_body, Tag) else soup
-        _walk(body, blocks, assets, idx, source_path=None if ctx.safe_mode else path)
+        _walk(body, blocks, assets, idx, source_path=None if ctx.safe_mode or ctx.remote_source else path)
         _report_html_fallbacks(ctx, blocks, self.name)
 
         doc = Document(

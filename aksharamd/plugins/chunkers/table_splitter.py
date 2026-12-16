@@ -5,7 +5,7 @@ from collections.abc import Iterator
 from typing import NamedTuple
 
 from ...models.block import Block
-from ...models.table import TableData
+from ...models.table import ExtractionMethod, TableData
 from ...renderers.table_markdown import TableRowRenderer, repeated_headers
 from ...utils import count_tokens
 
@@ -87,6 +87,52 @@ def iter_table_chunks(
         yield plan, renderer.render(plan.row_start, plan.row_end)
 
 
+def _html_ranges(
+    renderer: TableRowRenderer, whole: str, prefix: str, prefix_tokens: int,
+    max_tokens: int, budget: RepetitionBudget,
+) -> list[TableRangePlan] | None:
+    """Plan by rendered rows, charging for verification and output per range."""
+    # Only complete prefixes preserve caption units and header ownership.
+    # HTML headers are contiguous and scalar line breaks are normalized.
+    per_range = 2 * (len(prefix) + 1)
+    capacity = min(4 * len(whole), budget.remaining) // per_range
+    if capacity < 2 or not whole.startswith(prefix + "\n"):
+        return None
+    first = renderer.last_header + 1
+    lines = whole[len(prefix) + 1:].split("\n")
+    if len(lines) != renderer.table.row_count - first:
+        return None
+
+    groups = []
+    start = first
+    cost = prefix_tokens
+    for row, line in enumerate(lines, first):
+        tokens = count_tokens("\n" + line)
+        if row > start and cost + tokens > max_tokens:
+            groups.append((start, row - 1))
+            if len(groups) >= capacity:
+                return None
+            start = row
+            cost = prefix_tokens
+        cost += tokens
+    groups.append((start, renderer.table.row_count - 1))
+    if not budget.reserve(per_range * len(groups)):
+        return None
+
+    # Tokenization need not be additive. Verify before committing a split.
+    plans = []
+    for lo, hi in groups:
+        begin = 0 if lo == first else lo
+        measured = count_tokens(renderer.render(begin, hi))
+        if measured > max_tokens:
+            if lo != hi:
+                return None
+            plans.append(TableRangePlan(begin, hi, True, measured))
+        else:
+            plans.append(TableRangePlan(begin, hi))
+    return plans
+
+
 def _plan_ranges(
     renderer: TableRowRenderer, max_tokens: int, budget: RepetitionBudget | None = None,
 ) -> list[TableRangePlan]:
@@ -105,6 +151,11 @@ def _plan_ranges(
     # Compute header cost once (header rows + separator line)
     header_md = renderer.prefix()
     header_tokens = count_tokens(header_md)
+    if (table.extraction_method == ExtractionMethod.HTML_NATIVE
+            and len(body_rows) > 1 and header_tokens < max_tokens):
+        plans = _html_ranges(renderer, whole, header_md, header_tokens, max_tokens,
+                             budget or RepetitionBudget())
+        return plans or [TableRangePlan(0, table.row_count - 1)]
     # Planning also constructs a slice per row. Bound that work even when
     # many individually small tables occur together. Include the caption.
     cost = len(header_md) * len(body_rows)

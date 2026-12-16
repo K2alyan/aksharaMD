@@ -17,12 +17,20 @@ def literal_line(text: str) -> str:
     return _re.sub(r"^([0-9]{1,9})([.)])(?=\s|$)", r"\1\\\2", line)
 
 
+def strip_layout_marks(text: str) -> str:
+    """Match scalar cleaning without discarding script joiners or soft hyphens."""
+    return text.replace("\u200b", "").replace("\ufeff", "")
+
+
 def escape_tag_openers(text: str) -> str:
     """Keep literal tag-shaped units visible when Markdown allows inline HTML."""
     # Match the cleaner before checking for active tag delimiters.
-    text = _re.sub(r"[\u200b\u200c\u200d\ufeff\u00ad]", "", text)
+    text = strip_layout_marks(text)
     if "<" not in text:
         return text
+    # A block start such as "<style" needs no closing angle bracket in
+    # CommonMark. Protect tag-like line starts before adding list markers.
+    text = _re.sub(r"(?m)^([^\S\n]*)<(?=/?[a-zA-Z])", r"\1\\<", text)
     # A nested renderer may already have escaped the opener. Only a run
     # of even length leaves it active. Anchor before the entire slash run.
     return _re.sub(r"(?<!\\)((?:\\\\)*)<(?=[!?]|/?[a-zA-Z][\w-]*(?:\s[^<>]*|/?)>)", r"\1\\<", text)
