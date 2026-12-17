@@ -177,6 +177,9 @@ class LegacyOfficeParser(ParserPlugin):
                 if converted is not None:
                     blocks = _html_to_blocks(converted)
                     if blocks:
+                        from .html import _report_html_fallbacks
+
+                        _report_html_fallbacks(ctx, blocks, self.name)
                         ctx.document = Document(
                             source=str(path), file_type=file_type,
                             title=path.stem, pages=1, blocks=blocks,

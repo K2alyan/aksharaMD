@@ -82,9 +82,9 @@ def _show_first_run_onboarding() -> None:
     footer.append("Install everything:  ", style="bold")
     footer.append('pip install "aksharamd[full]"\n\n', style="cyan bold")
     footer.append(
-        "You can skip extras for now. When AksharaMD encounters content it cannot\n"
-        "fully extract, it flags it with a warning code and a lower readiness score\n"
-        "so you know exactly which extra to add - before bad data reaches your LLM.",
+        "You can skip extras for now. Check validation warnings and compare\n"
+        "important details with the source. Missing content and incorrect values\n"
+        "can occur without a warning or a change in readiness.",
         style="dim",
     )
     lines.append(footer)
@@ -577,9 +577,10 @@ def gate(manifest: Path, output_json: bool) -> None:
 @click.option(
     "--safe-mode", "safe_mode", is_flag=True, default=False,
     help=(
-        "Restrict parsing to safe, deterministic operations only. "
+        "Restrict external operations. Skip adjacent HTML/RST images and "
+        "disable file insertion and raw directives in structured RST. "
         "Disables: URL/S3 fetching, LibreOffice/Pandoc subprocesses, "
-        "Whisper ML inference, and OCR. Use when processing untrusted input."
+        "Whisper ML inference, and OCR. This does not sanitize output."
     ),
 )
 @click.option(

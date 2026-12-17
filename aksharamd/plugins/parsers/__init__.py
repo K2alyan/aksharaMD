@@ -16,7 +16,7 @@ from . import (
     pandoc_parser,
     pdf,
     pptx,
-    rst,  # must come after text so it overrides the TextParser fallback for .rst
+    rst,  # TextParser below wins for .rst in the default registry.
     rtf,
     spreadsheet,
     text,

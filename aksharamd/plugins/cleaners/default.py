@@ -5,15 +5,14 @@ import unicodedata
 
 from ...context import CompilationContext
 from ...models.block import BlockType
+from ...utils import strip_layout_marks
 from ..base import CleanerPlugin
 from ..registry import register_plugin
-
-_ZERO_WIDTH = re.compile(r"[​‌‍﻿­]")
 
 
 def _normalize_text(text: str) -> str:
     text = unicodedata.normalize("NFC", text)
-    text = _ZERO_WIDTH.sub("", text)
+    text = strip_layout_marks(text)
     text = re.sub(r"[ \t]+", " ", text)
     text = re.sub(r"\n{3,}", "\n\n", text)
     return text.strip()

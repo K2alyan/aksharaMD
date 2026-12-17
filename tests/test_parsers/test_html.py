@@ -166,3 +166,53 @@ def test_plain_blockquote_html_unchanged(tmp_path):
     admonitions = [b for b in ctx.document.blocks if b.type == BlockType.ADMONITION]
     assert len(bqs) == 1
     assert len(admonitions) == 0
+
+
+def test_multiple_row_groups_and_direct_rows(tmp_path):
+    ctx = _parse(
+        "<table><thead><tr><th>Dose</th></tr></thead>"
+        "<tbody><tr><td>0</td></tr></tbody><tr><td>-3</td></tr>"
+        "<tbody><tr><td>4</td></tr></tbody><tfoot><tr><td>1</td></tr></tfoot></table>",
+        tmp_path,
+    )
+    table = ctx.document.blocks[0].table_data
+    assert table.header_rows == [0]
+    assert table.row_count == 5
+    assert [(c.row, c.text) for c in table.cells] == list(enumerate(["Dose", "0", "-3", "4", "1"]))
+
+
+def test_nested_rows_stay_in_parent_cell(tmp_path):
+    ctx = _parse(
+        "<table><tr><td>Before<table><tbody><tr><td>-7</td></tr></tbody></table>"
+        "After</td></tr><tr><td>Control</td></tr></table>", tmp_path,
+    )
+    table = ctx.document.blocks[0].table_data
+    assert table.row_count == 2
+    assert [c.text for c in table.cells] == ["Before -7 After", "Control"]
+
+
+def test_incomplete_definition_keeps_unpaired_label(tmp_path):
+    ctx = _parse("<dl><dt>Dose</dt><dd></dd><dt>Unit</dt><dd>mg</dd></dl>", tmp_path)
+    assert [b.content for b in ctx.document.blocks] == [
+        "Term - Dose\nDefinition - [empty]", "Term - Unit\nDefinition - mg",
+    ]
+
+
+def test_shared_definition_preserves_inline_runs_around_blocks(tmp_path):
+    ctx = _parse(
+        "<dl><dt>A</dt><dt>B</dt><dd>Before <span>-7</span><!--omit-->"
+        "<p>Control</p>After <em>mg</em></dd></dl>", tmp_path,
+    )
+    assert [b.content for b in ctx.document.blocks] == [
+        "Term - A\nTerm - B\nDefinition - Before -7 Control After mg",
+    ]
+
+
+def test_nested_list_continuation_and_comment(tmp_path):
+    ctx = _parse(
+        '<ol start="12"><li>Start<!--omit--><ul><li>-2</li></ul>Then <b>stop</b>'
+        '<ul><li>0</li></ul>Done</li><li>Next</li></ol>', tmp_path,
+    )
+    assert ctx.document.blocks[0].content.splitlines() == [
+        "12. Start", "    - -2", "", "    Then stop", "    - 0", "", "    Done", "13. Next",
+    ]

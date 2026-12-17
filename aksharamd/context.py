@@ -42,7 +42,11 @@ class CompilationContext:
 
     # When True: no URL/S3 fetching, no subprocess calls (LibreOffice/Pandoc),
     # no ML inference (Whisper/OCR/Marker/pix2tex), archive listing only.
+    # HTML/RST skip adjacent images. Structured RST disables raw/file directives.
     safe_mode: bool = False
+
+    # A download's temporary directory is never a trusted markup asset root.
+    remote_source: bool = field(default=False, init=False, repr=False)
 
     # optional progress callback — set by Compiler when on_stage is provided;
     # parsers call ctx.progress("message") to surface fine-grained events
